@@ -10,7 +10,7 @@ The production control plane consists of the following components:
 | PostgreSQL | Optional persistent storage when the top-level `db` block is configured | 5432 |
 | rlark-server | Certificate management, Agent tunnels, SSH, health, and metrics | 8443 (HTTPS/WSS), 2222 (SSH), 8888 (internal HTTP) |
 | rlark-gateway | REST API gateway for the console and CLI | 8090 |
-| rlark-controller-manager | Job/Workflow/Domain reconciliation | 8080 (metrics), 8081 (health) |
+| rlark-controller-manager | Job/Domain reconciliation | 8080 (metrics), 8081 (health) |
 | rlark-ui | Web management console and `/api/` reverse proxy | 80 |
 
 The standalone Gateway binary defaults to `:8080`; `rlarkadm` overrides it to `:8090`.
@@ -40,12 +40,12 @@ kind: DeployConfig
 plane: control
 kubernetes:
   kubeconfig: ~/.kube/config
-  gateway-image: rlark:latest
-  controller-manager-image: rlark:latest
-  server-image: rlark:latest
+  gateway-image: ghcr.io/rlinf/rlark:v0.1.0
+  controller-manager-image: ghcr.io/rlinf/rlark:v0.1.0
+  server-image: ghcr.io/rlinf/rlark:v0.1.0
   kcp-image: kcp:v0.30.0
   postgresql-image: postgres:15
-  ui-image: rlark-ui:latest
+  ui-image: ghcr.io/rlinf/rlark-ui:v0.1.0
   storage:
     type: pvc
     storage-class: ""
@@ -111,3 +111,5 @@ curl --fail http://localhost:8080/
 ```
 
 Gateway has no dedicated health route; use its Deployment readiness and logs.
+
+For Controller Manager, `/healthz` only reports process liveness and never probes external dependencies, while `/readyz` fails until the informer caches have synced. A Controller Manager that is live but not ready is still warming its caches, not broken.
