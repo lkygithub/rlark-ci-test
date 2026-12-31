@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,6 +129,7 @@ func schedulableNode(name, namespace string, labels map[string]string) *rlarkv1a
 
 func schedulableNodeStatus() rlarkv1alpha1.NodeStatus {
 	return rlarkv1alpha1.NodeStatus{
+		KubernetesNodeUID: "native-uid",
 		Conditions: []metav1.Condition{
 			{Type: rlarkv1alpha1.ConditionTypeAgentConnected, Status: metav1.ConditionTrue},
 			{Type: rlarkv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue},
@@ -143,6 +148,7 @@ func reconcilerWithDefaultPlacement(t *testing.T, task *rlarkv1alpha1.Task) (*Re
 	t.Helper()
 	scheme := jobTestScheme(t)
 	node := schedulableNode("node", "default", nil)
+	node.Status.CapabilitySnapshot = rlarkv1alpha1.NodeCapabilitySnapshot{}
 	cluster := &rlarkv1alpha1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
 		Spec:       rlarkv1alpha1.ClusterSpec{AgentNamespace: "default"},
@@ -169,6 +175,7 @@ func rayTaskTemplate(t *testing.T, name string, head bool, replicas *int32, run 
 	return rlarkv1alpha1.JobTaskTemplate{Name: name, Head: head, TaskSpec: rlarkv1alpha1.TaskSpec{
 		Runtime: rlarkv1alpha1.TaskRuntimeSpec{Kind: rlarkv1alpha1.RuntimeKind(rlarkv1alpha1.AgentTypeKubernetes)},
 		Workload: rlarkv1alpha1.TaskWorkloadSpec{
+			Template:   &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "test"}}}},
 			Kind:       taskapi.WorkloadTypeRay,
 			Version:    taskapi.WorkloadVersionRayV1,
 			Parameters: apiextensionsv1.JSON{Raw: parameters},
@@ -385,8 +392,14 @@ func TestAdoptedOwnerReferenceOnlyTaskBackfillsJobLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.Labels[jobLabel] != job.Name {
+	if task.Labels[jobLabel] != utils.ParentLabelValue(job.Name) {
 		t.Fatalf("adopted Task did not get the Job label backfilled: %#v", task.Labels)
+	}
+	if task.Labels[jobUIDLabel] != string(job.UID) {
+		t.Fatalf("adopted Task did not get the Job UID label backfilled: %#v", task.Labels)
+	}
+	if got := utils.ParentName(task, rlarkv1alpha1.GroupVersion.String(), "Job", jobLabel); got != job.Name {
+		t.Fatalf("utils.ParentName() = %q, want the Job name %q", got, job.Name)
 	}
 
 	// The backfill is what keeps the adopted Task discoverable through the
@@ -506,7 +519,7 @@ func TestPrunedTaskResumesWhenItsTemplateIsAddedBack(t *testing.T) {
 		t.Fatalf("suspending a pruned Task kept a digest it never compiled: %q", digest)
 	}
 
-	if _, err := r.reconcileTaskInNamespace(context.Background(), job, template, "default", logr.Discard()); err != nil {
+	if _, err := r.reconcileTaskInNamespace(context.Background(), job, template, "default", logr.Discard(), nil); err != nil {
 		t.Fatal(err)
 	}
 	var resumed rlarkv1alpha1.Task
@@ -515,6 +528,57 @@ func TestPrunedTaskResumesWhenItsTemplateIsAddedBack(t *testing.T) {
 	}
 	if resumed.Spec.Suspended {
 		t.Fatalf("Task stayed suspended after its template came back: %#v", resumed)
+	}
+}
+
+func TestJobRecoveryConvergesFromObservedTaskInOnePass(t *testing.T) {
+	for _, tc := range []struct {
+		previous rlarkv1alpha1.JobPhase
+		observed rlarkv1alpha1.TaskPhase
+		want     rlarkv1alpha1.JobPhase
+		progress string
+	}{
+		{rlarkv1alpha1.JobPhaseFailed, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.JobPhaseRunning, jobReasonTasksRunning},
+		{rlarkv1alpha1.JobPhaseStopped, rlarkv1alpha1.TaskPhaseRunning, rlarkv1alpha1.JobPhaseRunning, jobReasonTasksRunning},
+		{rlarkv1alpha1.JobPhaseSucceeded, rlarkv1alpha1.TaskPhaseFailed, rlarkv1alpha1.JobPhaseFailed, ""},
+		{rlarkv1alpha1.JobPhaseFailed, rlarkv1alpha1.TaskPhasePending, rlarkv1alpha1.JobPhasePending, jobReasonAwaitingTasks},
+	} {
+		t.Run(string(tc.previous)+"_to_"+string(tc.want), func(t *testing.T) {
+			template := rayTaskTemplate(t, "actor", true, nil, "")
+			old := metav1.Unix(1, 0)
+			job := &rlarkv1alpha1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "job", UID: "job-uid", Generation: 7},
+				Spec:       rlarkv1alpha1.JobSpec{Tasks: []rlarkv1alpha1.JobTaskTemplate{template}},
+				Status:     rlarkv1alpha1.JobStatus{Phase: tc.previous, StartTime: &old, EndTime: &old},
+			}
+			task := buildTask(job, template, "job-actor", "default")
+			task.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, rlarkv1alpha1.GroupVersion.WithKind("Job"))}
+			task.Status.Phase = tc.observed
+			r, _ := reconcilerWithDefaultPlacement(t, task)
+
+			changed, err := r.ReconcileStateMachine(t.Context(), job)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Equal(t, tc.observed, job.Status.Tasks[0].Phase)
+			require.Equal(t, tc.want, job.Status.Phase)
+			require.True(t, job.Status.StartTime.After(old.Time))
+			condition := apimeta.FindStatusCondition(job.Status.Conditions, jobConditionProgressing)
+			if tc.progress == "" {
+				require.Nil(t, condition)
+				require.NotNil(t, job.Status.EndTime)
+			} else {
+				require.NotNil(t, condition)
+				require.Equal(t, tc.progress, condition.Reason)
+				require.Equal(t, job.Generation, condition.ObservedGeneration)
+				require.Nil(t, job.Status.EndTime)
+			}
+
+			settled := job.Status.DeepCopy()
+			changed, err = r.ReconcileStateMachine(t.Context(), job)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, *settled, job.Status)
+		})
 	}
 }
 
@@ -806,6 +870,7 @@ func TestResolveTaskNamespaceRejectsIneligibleClusters(t *testing.T) {
 		{name: "cordoned", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Cordoned: true}}},
 		{name: "draining", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Draining: true}}},
 		{name: "delisted", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{Delisted: true}}},
+		{name: "node-only-online-is-not-execution-ready", cluster: rlarkv1alpha1.Cluster{Spec: rlarkv1alpha1.ClusterSpec{ManagementMode: rlarkv1alpha1.ClusterManagementModeNodeOnly}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			template := placementRayTaskTemplate(t, "worker", rlarkv1alpha1.TaskPlacementSpec{NodeSelector: map[string]string{"zone": "new"}})
@@ -1074,12 +1139,23 @@ func TestDispatchResolvesNamespaceBeforeMutating(t *testing.T) {
 	cluster := &rlarkv1alpha1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: rlarkv1alpha1.ClusterSpec{AgentNamespace: "workers"}, Status: rlarkv1alpha1.ClusterStatus{Phase: rlarkv1alpha1.ClusterOnline}}
 	scheme := jobTestScheme(t)
 	baseClient := jobTestClientBuilder(scheme).WithObjects(task, node, cluster).Build()
-	c := &failSecondNodeListClient{Client: baseClient}
-	r := &Reconciler{Client: c, Scheme: scheme}
-	if _, err := r.dispatchTasks(context.Background(), job, logr.Discard()); err != nil {
+	var before rlarkv1alpha1.Task
+	if err := baseClient.Get(context.Background(), client.ObjectKeyFromObject(task), &before); err != nil {
 		t.Fatal(err)
 	}
-	if c.lists != 1 {
-		t.Fatalf("Node lists = %d, want 1", c.lists)
+	c := &failSecondNodeListClient{Client: baseClient}
+	r := &Reconciler{Client: c, Scheme: scheme}
+	if _, err := r.dispatchTasks(context.Background(), job, logr.Discard()); err == nil {
+		t.Fatal("expected candidate recheck failure")
+	}
+	var unchanged rlarkv1alpha1.Task
+	if err := baseClient.Get(context.Background(), client.ObjectKeyFromObject(task), &unchanged); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(unchanged.Spec, before.Spec) {
+		t.Fatal("failed candidate recheck mutated Task")
+	}
+	if c.lists != 2 {
+		t.Fatalf("Node lists = %d, want initial resolution and candidate recheck", c.lists)
 	}
 }

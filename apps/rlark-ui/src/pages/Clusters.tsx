@@ -1,3 +1,5 @@
+import { hasAuthSession } from "../api";
+import { workerSSHCommand, workerSSHAccess } from "../utils/sshKeys";
 import {
   Fragment,
   useCallback,
@@ -34,6 +36,7 @@ import { useAutoRefresh } from "../hooks";
 import { copyText } from "../utils/clipboard";
 import {
   categoryLabels,
+  DISK_USAGE_WARNING_PERCENT,
   formatResourceQuantity,
   getGPUResourceKey,
   getNodeDeviceModel,
@@ -45,12 +48,15 @@ import {
   getNodeResourceSummary,
   getResourceUsagePercent,
   isBusinessWorkerNode,
+  isDiskUsageWarning,
   parseResourceQuantity,
 } from "../utils/nodes";
 import {
+  canOpenWorkerTerminal,
   buildNodeWorkloads,
   isActiveWorkerPhase,
 } from "../utils/nodeWorkloads";
+import { parentNameFromLabel } from "../utils/crd";
 import {
   compareSortValues,
   MetricCard,
@@ -75,8 +81,11 @@ import {
 import { pullProgressLabel } from "../utils/pullProgress";
 
 type NodeWorker = {
+  creatorID?: string;
   id: string;
   crName: string;
+  tenantID: string;
+  task?: CRDTask;
   name: string;
   job: string;
   role: string;
@@ -104,6 +113,7 @@ function formatRelativeTime(value: string | undefined, zh: boolean): string {
 }
 
 export function ClustersPage({
+  subjectID,
   copy: c,
   initialView,
   selectedNodeName,
@@ -111,6 +121,7 @@ export function ClustersPage({
   onTaskNavigate,
 }: {
   copy: Copy;
+  subjectID?: string;
   initialView?: "clusters" | "nodes";
   selectedNodeName?: string;
   onNavigate?: (name?: string) => void;
@@ -254,8 +265,60 @@ export function ClustersPage({
     );
   }
 
+  const selectedMatches = selectedNodeName
+    ? realNodes.filter((n) =>
+        selectedNodeName.includes("/")
+          ? `${n.metadata.namespace ?? ""}/${n.metadata.name}` ===
+            selectedNodeName
+          : n.metadata.name === selectedNodeName,
+      )
+    : [];
   const selectedNodeObj =
-    realNodes.find((n) => n.metadata.name === selectedNodeName) ?? null;
+    selectedMatches.length === 1 ? selectedMatches[0] : null;
+
+  if (selectedNodeName && !selectedNodeObj) {
+    return (
+      <div className="page-content resource-page node-detail-page">
+        <div className="section-heading">
+          <div>
+            <button
+              className="plain-button back-button"
+              onClick={() => onNavigate?.()}
+            >
+              ← {zh ? "返回节点列表" : "Back"}
+            </button>
+            <span className="eyebrow">
+              <Settings size={13} />
+              {zh ? "节点详情" : "Node Detail"}
+            </span>
+          </div>
+        </div>
+        <section className="panel node-properties-panel">
+          <h2>
+            {selectedMatches.length > 1
+              ? zh
+                ? "节点名称不唯一"
+                : "Ambiguous node name"
+              : zh
+                ? "节点不可用"
+                : "Node unavailable"}
+          </h2>
+          <p>
+            {zh
+              ? "请从节点列表选择带有明确集群范围的节点。"
+              : "Select a node with an explicit cluster scope from the list."}
+          </p>
+          <button
+            className="secondary-button"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+          >
+            {zh ? "刷新" : "Refresh"}
+          </button>
+        </section>
+      </div>
+    );
+  }
 
   if (selectedNodeName && selectedNodeObj) {
     return (
@@ -275,6 +338,7 @@ export function ClustersPage({
           </div>
         </div>
         <NodeDetailReal
+          subjectID={subjectID}
           node={selectedNodeObj}
           copy={c}
           onTaskNavigate={onTaskNavigate}
@@ -401,7 +465,9 @@ export function ClustersPage({
             initialQuery={initialQuery}
             onRefresh={handleRefresh}
             refreshing={refreshing}
-            onSelectNode={(name) => onNavigate?.(name)}
+            onSelectNode={(name, namespace) =>
+              onNavigate?.(`${namespace ?? ""}/${name}`)
+            }
           />
         </section>
       )}
@@ -584,6 +650,8 @@ export function ClusterDetailReal({
 }
 
 export function NodeDetailReal({
+  subjectID,
+  adminMode = false,
   node,
   copy: c,
   onTaskNavigate,
@@ -592,18 +660,29 @@ export function NodeDetailReal({
   node: CRDNode;
   copy: Copy;
   onTaskNavigate?: (name: string) => void;
+  subjectID?: string;
+  adminMode?: boolean;
   showConditions?: boolean;
 }) {
   const zh = c.nav.overview === "总览";
+  const serviceOnly =
+    node.spec.runtime?.type === "Docker" || node.spec.runtime?.type === "Raw";
   const [nodeWorkers, setNodeWorkers] = useState<NodeWorker[]>([]);
   useAutoRefresh(
     async () => {
+      if (serviceOnly) {
+        setNodeWorkers([]);
+        return;
+      }
       const [taskItems, podItems] = await Promise.all([
         tasksApi.list(),
         podsApi.list(),
       ]);
       const tasks = new Map<string, CRDTask>(
-        taskItems.map((task) => [task.metadata?.name ?? "", task]),
+        taskItems.map((task) => [
+          `${task.metadata?.namespace}/${task.metadata?.name}`,
+          task,
+        ]),
       );
       const workers: NodeWorker[] = (podItems as Record<string, unknown>[])
         .filter(
@@ -617,18 +696,31 @@ export function NodeDetailReal({
         )
         .map(
           (pod: {
-            metadata?: { name?: string; namespace?: string };
+            metadata?: {
+              name?: string;
+              namespace?: string;
+              labels?: Record<string, string>;
+              annotations?: Record<string, string>;
+            };
             spec?: { taskName?: string; podName?: string; domain?: string };
             status?: { phase?: string; ip?: string };
           }) => {
-            const task = tasks.get(pod.spec?.taskName ?? "");
-            const job = task?.metadata?.labels?.["rlinf.io/job"];
-            if (!job) return null;
+            const task = tasks.get(
+              `${pod.metadata?.namespace}/${pod.spec?.taskName}`,
+            );
+            // The Job name lives in an annotation because the label holds a
+            // digest. A Pod whose Job name cannot be read is still a real
+            // Worker on the Node, so keep the row and leave the column blank.
+            const job = parentNameFromLabel(task?.metadata, "rlinf.io/job");
             return {
               id: `${pod.metadata?.namespace ?? ""}/${pod.metadata?.name ?? ""}`,
+              creatorID: pod.metadata?.annotations?.["rlark.io/created-by"],
               crName: pod.metadata?.name ?? "",
+              task,
+              tenantID:
+                pod.metadata?.labels?.["rlark.io/tenant-id"] || "default",
               name: pod.spec?.podName || pod.metadata?.name || "—",
-              job,
+              job: job || "—",
               role:
                 task?.metadata?.annotations?.["rlark.io/ray-role"] ??
                 task?.spec?.role ??
@@ -644,14 +736,11 @@ export function NodeDetailReal({
                 )?.resources?.requests ?? {},
             };
           },
-        )
-        .filter(
-          (worker: NodeWorker | null): worker is NodeWorker => worker !== null,
         );
       setNodeWorkers(workers.sort((a, b) => a.name.localeCompare(b.name)));
     },
     10000,
-    [node.metadata.name],
+    [node.metadata.namespace, node.metadata.name, serviceOnly],
   );
   const phase = (node.status?.phase ?? "Offline") as Phase;
   const schedulingBadge = nodeSchedulingBadgeState(node);
@@ -767,8 +856,8 @@ export function NodeDetailReal({
       allocatable[diskKey] ?? capacity[diskKey],
     );
   const diskWarning =
-    node.status?.diskPressure === true ||
-    (diskPercent !== null && diskPercent >= 90);
+    isDiskUsageWarning(node) ||
+    (diskPercent !== null && diskPercent >= DISK_USAGE_WARNING_PERCENT);
   const resourceItems = [
     { key: "cpu", label: "CPU", icon: Cpu, available: true },
     {
@@ -882,18 +971,29 @@ export function NodeDetailReal({
           </div>
           <div>
             <small>{zh ? "接入形态" : "Agent type"}</small>
-            <strong>{node.spec.agentType ?? "—"}</strong>
+            <strong>
+              {node.spec.runtime?.type ?? node.spec.agentType ?? "—"}
+            </strong>
           </div>
           <div>
             <small>{zh ? "系统 / 架构" : "System / Arch"}</small>
             <strong>
-              {node.status?.nodeInfo?.operatingSystem ?? "—"} ·{" "}
-              {node.status?.nodeInfo?.architecture ?? "—"}
+              {node.status?.agentService?.os ??
+                node.status?.nodeInfo?.operatingSystem ??
+                "—"}{" "}
+              ·{" "}
+              {node.status?.agentService?.architecture ??
+                node.status?.nodeInfo?.architecture ??
+                "—"}
             </strong>
           </div>
           <div>
             <small>{zh ? "Agent 版本" : "Agent version"}</small>
-            <strong>{node.status?.nodeInfo?.agentVersion ?? "—"}</strong>
+            <strong>
+              {node.status?.agentService?.version ??
+                node.status?.nodeInfo?.agentVersion ??
+                "—"}
+            </strong>
           </div>
         </div>
 
@@ -910,135 +1010,149 @@ export function NodeDetailReal({
                   </small>
                 </div>
               </div>
-              <div className="node-capacity-grid">
-                {resourceItems.map(({ key, label, icon: Icon, available }) => {
-                  const percent =
-                    key === "ephemeral-storage"
-                      ? diskPercent
-                      : available
-                        ? getPercent(key)
-                        : null;
-                  const usedLabel =
-                    key === "ephemeral-storage" && diskUsage
-                      ? zh
-                        ? "已使用"
-                        : "Used"
-                      : zh
-                        ? "已请求"
-                        : "Requested";
-                  const usedValue =
-                    key === "ephemeral-storage" && diskUsage
-                      ? formatResourceQuantity(
-                          key,
-                          String(diskUsage.usedBytes),
-                          zh,
-                        )
-                      : formatUsedResource(key);
-                  const totalValue =
-                    key === "ephemeral-storage" && diskUsage
-                      ? formatResourceQuantity(
-                          key,
-                          String(diskUsage.capacityBytes),
-                          zh,
-                        )
-                      : formatResourceQuantity(
-                          key,
-                          allocatable[key] ?? capacity[key],
-                          zh,
-                        );
-                  const availableValue =
-                    key === "ephemeral-storage" && diskUsage
-                      ? formatResourceQuantity(
-                          key,
-                          String(diskUsage.availableBytes),
-                          zh,
-                        )
-                      : formatAvailableResource(key);
-                  return (
-                    <div
-                      className={`node-capacity-card${
-                        key === "ephemeral-storage" && diskWarning
-                          ? " is-warning"
-                          : ""
-                      }`}
-                      key={key}
-                    >
-                      <div className="node-capacity-title">
-                        <span>
-                          <Icon size={16} />
-                        </span>
-                        <strong>{label}</strong>
-                        {key === "ephemeral-storage" && diskWarning && (
-                          <span
-                            className="node-capacity-alert"
-                            tabIndex={0}
-                            aria-label={
-                              zh
-                                ? "查看磁盘异常详情"
-                                : "View disk alert details"
-                            }
-                          >
-                            <AlertCircle size={16} />
-                            <span
-                              className="node-capacity-alert-tooltip"
-                              role="status"
-                            >
-                              <strong>
-                                {zh
-                                  ? "健康与容量告警"
-                                  : "Health & capacity alert"}
-                              </strong>
-                              <small>
-                                {node.status?.diskPressure
-                                  ? zh
-                                    ? "节点存在磁盘压力，请及时清理空间"
-                                    : "Node disk pressure detected; free up space"
-                                  : zh
-                                    ? `磁盘使用率已达到 ${diskPercent ?? 90}%，请及时清理空间`
-                                    : `Disk usage reached ${diskPercent ?? 90}%; free up space`}
-                              </small>
+              {serviceOnly ? (
+                <p>
+                  {zh
+                    ? "未采集资源库存与工作负载；不能据此推断可用容量或负载为零"
+                    : "Inventory and workloads are not observed; available capacity and zero usage cannot be inferred"}
+                </p>
+              ) : (
+                <div className="node-capacity-grid">
+                  {resourceItems.map(
+                    ({ key, label, icon: Icon, available }) => {
+                      const percent =
+                        key === "ephemeral-storage"
+                          ? diskPercent
+                          : available
+                            ? getPercent(key)
+                            : null;
+                      const usedLabel =
+                        key === "ephemeral-storage" && diskUsage
+                          ? zh
+                            ? "已使用"
+                            : "Used"
+                          : zh
+                            ? "已请求"
+                            : "Requested";
+                      const usedValue =
+                        key === "ephemeral-storage" && diskUsage
+                          ? formatResourceQuantity(
+                              key,
+                              String(diskUsage.usedBytes),
+                              zh,
+                            )
+                          : formatUsedResource(key);
+                      const totalValue =
+                        key === "ephemeral-storage" && diskUsage
+                          ? formatResourceQuantity(
+                              key,
+                              String(diskUsage.capacityBytes),
+                              zh,
+                            )
+                          : formatResourceQuantity(
+                              key,
+                              allocatable[key] ?? capacity[key],
+                              zh,
+                            );
+                      const availableValue =
+                        key === "ephemeral-storage" && diskUsage
+                          ? formatResourceQuantity(
+                              key,
+                              String(diskUsage.availableBytes),
+                              zh,
+                            )
+                          : formatAvailableResource(key);
+                      return (
+                        <div
+                          className={`node-capacity-card${
+                            key === "ephemeral-storage" && diskWarning
+                              ? " is-warning"
+                              : ""
+                          }`}
+                          key={key}
+                        >
+                          <div className="node-capacity-title">
+                            <span>
+                              <Icon size={16} />
                             </span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="node-capacity-progress">
-                        <div className="node-capacity-track">
-                          <i style={{ width: `${percent ?? 0}%` }} />
+                            <strong>{label}</strong>
+                            {key === "ephemeral-storage" && diskWarning && (
+                              <span
+                                className="node-capacity-alert"
+                                tabIndex={0}
+                                aria-label={
+                                  zh
+                                    ? "查看磁盘异常详情"
+                                    : "View disk alert details"
+                                }
+                              >
+                                <AlertCircle size={16} />
+                                <span
+                                  className="node-capacity-alert-tooltip"
+                                  role="status"
+                                >
+                                  <strong>
+                                    {zh
+                                      ? "健康与容量告警"
+                                      : "Health & capacity alert"}
+                                  </strong>
+                                  <small>
+                                    {node.status?.diskPressure
+                                      ? zh
+                                        ? "节点存在磁盘压力，请及时清理空间"
+                                        : "Node disk pressure detected; free up space"
+                                      : zh
+                                        ? `磁盘使用率已达到 ${diskPercent ?? 90}%，请及时清理空间`
+                                        : `Disk usage reached ${diskPercent ?? 90}%; free up space`}
+                                  </small>
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <div className="node-capacity-progress">
+                            <div className="node-capacity-track">
+                              <i style={{ width: `${percent ?? 0}%` }} />
+                            </div>
+                            <b>
+                              {available
+                                ? percent === null
+                                  ? "—"
+                                  : `${percent}%`
+                                : zh
+                                  ? "无"
+                                  : "None"}
+                            </b>
+                          </div>
+                          <div className="node-capacity-amounts">
+                            <span>
+                              <em>{usedLabel}</em>
+                              <strong>
+                                {available ? usedValue : zh ? "无" : "None"}
+                              </strong>
+                            </span>
+                            <span>
+                              <em>{zh ? "总量" : "Total"}</em>
+                              <strong>
+                                {available ? totalValue : zh ? "无" : "None"}
+                              </strong>
+                            </span>
+                            <span>
+                              <em>{zh ? "剩余量" : "Available"}</em>
+                              <strong>
+                                {available
+                                  ? availableValue
+                                  : zh
+                                    ? "无"
+                                    : "None"}
+                              </strong>
+                            </span>
+                          </div>
                         </div>
-                        <b>
-                          {available
-                            ? percent === null
-                              ? "—"
-                              : `${percent}%`
-                            : zh
-                              ? "无"
-                              : "None"}
-                        </b>
-                      </div>
-                      <div className="node-capacity-amounts">
-                        <span>
-                          <em>{usedLabel}</em>
-                          <strong>
-                            {available ? usedValue : zh ? "无" : "None"}
-                          </strong>
-                        </span>
-                        <span>
-                          <em>{zh ? "总量" : "Total"}</em>
-                          <strong>
-                            {available ? totalValue : zh ? "无" : "None"}
-                          </strong>
-                        </span>
-                        <span>
-                          <em>{zh ? "剩余量" : "Available"}</em>
-                          <strong>
-                            {available ? availableValue : zh ? "无" : "None"}
-                          </strong>
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    },
+                  )}
+                </div>
+              )}
             </section>
 
             {pullProgress.length > 0 && (
@@ -1175,24 +1289,28 @@ export function NodeDetailReal({
           </aside>
         </div>
       </div>
-      <section className="node-worker-panel">
-        <div className="worker-panel-head">
-          <div>
-            <span className="eyebrow">
-              {zh ? "运行实例" : "Runtime instances"}
+      {!serviceOnly && (
+        <section className="node-worker-panel">
+          <div className="worker-panel-head">
+            <div>
+              <span className="eyebrow">
+                {zh ? "运行实例" : "Runtime instances"}
+              </span>
+              <h3>{zh ? "Worker 列表" : "Worker list"}</h3>
+            </div>
+            <span className="worker-total-count">
+              {nodeWorkers.length} {zh ? "个 Worker" : "workers"}
             </span>
-            <h3>{zh ? "Worker 列表" : "Worker list"}</h3>
           </div>
-          <span className="worker-total-count">
-            {nodeWorkers.length} {zh ? "个 Worker" : "workers"}
-          </span>
-        </div>
-        <NodeWorkerTable
-          workers={nodeWorkers}
-          copy={c}
-          onTaskNavigate={onTaskNavigate}
-        />
-      </section>
+          <NodeWorkerTable
+            subjectID={subjectID}
+            adminMode={adminMode}
+            workers={nodeWorkers}
+            copy={c}
+            onTaskNavigate={onTaskNavigate}
+          />
+        </section>
+      )}
       {showConditions && (
         <section className="node-insight-section node-conditions-section">
           <div className="node-insight-section-head">
@@ -1268,10 +1386,14 @@ export function NodeDetailReal({
 }
 
 function NodeWorkerTable({
+  subjectID,
+  adminMode,
   workers,
   copy: c,
   onTaskNavigate,
 }: {
+  subjectID?: string;
+  adminMode: boolean;
   workers: NodeWorker[];
   copy: Copy;
   onTaskNavigate?: (name: string) => void;
@@ -1286,6 +1408,19 @@ function NodeWorkerTable({
   const tableRef = useRef<HTMLDivElement>(null);
   const dragState = useRef({ active: false, x: 0, scrollLeft: 0 });
   const [dragging, setDragging] = useState(false);
+  const [personal, setPersonal] =
+    useState<Awaited<ReturnType<typeof sshKeysApi.directory>>>();
+  useEffect(() => {
+    if (hasAuthSession("admin")) return;
+    const controller = new AbortController();
+    sshKeysApi
+      .directory(controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setPersonal(result);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
   const [sshConfig, setSSHConfig] = useState<{
     sshJumpHost?: string;
     sshJumpPort?: string;
@@ -1399,13 +1534,26 @@ function NodeWorkerTable({
         </thead>
         <tbody>
           {sortedWorkers.map((worker) => {
+            const terminalAllowed = canOpenWorkerTerminal(
+              worker,
+              subjectID,
+              adminMode,
+            );
             const requestText = requestTextFor(worker);
-            const sshJump = sshConfig.sshJumpHost
-              ? `${sshConfig.sshJumpHost}${sshConfig.sshJumpPort ? `:${sshConfig.sshJumpPort}` : ""}`
-              : "";
-            const sshCommand = sshJump
-              ? `ssh -J ${sshJump} root@${worker.name} -p 2222`
-              : "";
+            const access = workerSSHAccess(
+              worker.task,
+              personal?.tenantID === worker.tenantID ? personal.keys : [],
+            );
+            const sshCommand =
+              access?.ownerId &&
+              workerSSHCommand(
+                sshConfig.sshJumpHost,
+                sshConfig.sshJumpPort,
+                worker.tenantID,
+                worker.name,
+                access.ownerId,
+                access.port,
+              );
             const isExpanded = expanded === worker.id;
             return (
               <Fragment key={worker.id}>
@@ -1453,10 +1601,22 @@ function NodeWorkerTable({
                       </button>
                       <button
                         className="icon-button worker-terminal-icon"
-                        disabled={!worker.crName}
-                        title={zh ? "打开 WebTerminal" : "Open WebTerminal"}
+                        disabled={!terminalAllowed}
+                        title={
+                          terminalAllowed
+                            ? zh
+                              ? "打开 WebTerminal"
+                              : "Open WebTerminal"
+                            : !worker.crName
+                              ? zh
+                                ? "WebTerminal 不可用"
+                                : "WebTerminal unavailable"
+                              : zh
+                                ? "仅 Worker 创建者可打开 WebTerminal"
+                                : "Only the Worker creator can open WebTerminal"
+                        }
                         onClick={() => {
-                          if (!worker.crName) return;
+                          if (!terminalAllowed) return;
                           const params = new URLSearchParams({
                             job: worker.job,
                             worker: worker.crName,
@@ -1601,4 +1761,10 @@ function NodeWorkerTable({
     </div>
   );
 }
-import { nodesApi, podsApi, systemConfigApi, tasksApi } from "../backend";
+import {
+  nodesApi,
+  podsApi,
+  systemConfigApi,
+  tasksApi,
+  sshKeysApi,
+} from "../backend";

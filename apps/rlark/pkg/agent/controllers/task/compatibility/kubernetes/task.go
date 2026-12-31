@@ -9,12 +9,16 @@ import (
 	"fmt"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/plan"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	executionplan "github.com/rlinf/rlark/apps/rlark/pkg/execution/plan"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/nodeplacement"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
+	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
 // RuntimeKindKubernetes is the Runtime kind selected by Kubernetes Task specs.
@@ -45,13 +49,21 @@ func DecodeTask(task *rlarkv1alpha1.Task) (coordination.TaskSnapshot, error) {
 		return coordination.TaskSnapshot{}, fmt.Errorf("ray workload requires a Pod template")
 	}
 	template := *task.Spec.Workload.Template.DeepCopy()
-	if len(task.Spec.Placement.NodeSelector) != 0 {
-		if template.Spec.NodeSelector == nil {
-			template.Spec.NodeSelector = make(map[string]string, len(task.Spec.Placement.NodeSelector))
+	tenant.Inherit(task, &template)
+	// The log collector needs the actual Job name, not its digest or a
+	// prefix of a Task name. Never accept log attribution from a Pod template.
+	const jobAnnotation = "rlark.io/management-job-name"
+	delete(template.Annotations, jobAnnotation)
+	if owner := metav1.GetControllerOf(task); owner != nil && owner.UID != "" && owner.Name != "" {
+		parent := utils.ParentRef{UID: owner.UID, APIVersion: rlarkv1alpha1.GroupVersion.String(), Kind: "Job", Name: owner.Name}
+		if parent.Controls(task) && task.Labels["rlinf.io/job-uid"] == string(owner.UID) &&
+			task.Annotations[utils.ParentUIDAnnotation] == string(owner.UID) &&
+			task.Annotations[utils.ParentNameAnnotation("rlinf.io/job")] == owner.Name {
+			template.Annotations[jobAnnotation] = owner.Name
 		}
-		for key, value := range task.Spec.Placement.NodeSelector {
-			template.Spec.NodeSelector[key] = value
-		}
+	}
+	if err := nodeplacement.ApplyNativeSelector(&template.Spec, task.Spec.Placement.NodeSelector); err != nil {
+		return coordination.TaskSnapshot{}, err
 	}
 	requirements := executionplan.Requirements{}
 	localEnvironments := make([]coordination.LocalEnvironmentDeclaration, 0, len(task.Spec.Environments))
@@ -78,6 +90,7 @@ func DecodeTask(task *rlarkv1alpha1.Task) (coordination.TaskSnapshot, error) {
 	}
 	return coordination.TaskSnapshot{
 		Identity: agentruntime.TaskIdentity{
+			TenantID: tenant.IDOf(task),
 			Logical: agentruntime.LogicalTaskID{
 				Namespace: task.Namespace,
 				Name:      task.Name,

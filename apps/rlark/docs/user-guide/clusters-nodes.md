@@ -2,6 +2,28 @@
 
 Use this guide to find a data-plane cluster and confirm that it has suitable Worker capacity before creating a Job.
 
+The tenant console shows **Nodes** assigned to the current tenant and **Clusters** containing those Nodes. In a shared cluster, node counts, hardware models and region come from the assigned Nodes. The **Overview** map and resource cards use the same inventory. The Jobs card shows Jobs belonging to the current tenant, including those created by other members. With no assigned Nodes, Clusters and Nodes are empty. An operator can see all clusters and nodes in the management console.
+
+## Management mode is separate from runtime
+
+1. Open **Clusters** and check the management-mode badge independently of category
+   and runtime counts: **Cluster Agent** or **Independent nodes**.
+2. For independent nodes, inspect the access-health label. An empty cluster shows
+   **No nodes**; Cluster Agent connectivity is **not applicable**.
+3. For Ray training or device requests in the console, choose a **Cluster Agent** Kubernetes cluster. Online status for independent nodes indicates management connectivity. Kubernetes unmanaged-node discovery and the corresponding lifecycle actions are unavailable.
+
+### When to use a Docker node
+
+On independent Docker hosts, users with management API access can evaluate **UniversalPod execution (preview)**. Ask an operator to [enable node execution](../admin-guide/node-service-access.md) and preload the image, then follow the [management API example](../api/examples.md#inspect-universalpod-compilation). Starting the console's Docker Compose example alone leaves execution disabled.
+
+Use this preview to evaluate simple container groups on one designated host owned by your tenant. End-to-end validation of tenant user workflows is incomplete. Choose Kubernetes for GPUs, embodied devices, volume mounts or Ray training. Raw nodes support management only.
+
+See [Cluster concepts](../concepts.md) for vocabulary, the [CRD reference](../reference/crd.md)
+for field/status semantics, and [node service access](../admin-guide/node-service-access.md)
+for enrollment and migration. The Worker phase and lifecycle rules below apply
+to **ClusterAgent** clusters unless otherwise stated. Aggregation mechanisms live
+in the [Cluster package](https://github.com/RLinf/RLark/blob/main/apps/rlark/pkg/controllermanager/cluster/README.md).
+
 ## Task 1: Find an Available Cluster
 
 1. Open **Clusters** in the platform console.
@@ -32,29 +54,97 @@ When creating a Job, the console offers **Online** and **Downgraded** clusters. 
 
 ![Cluster list](../images/ui/first-login-cluster-list.png)
 
+Archived Job restoration uses an asynchronous core operation rather than the active Job resume check.
+Restoration success means a new Job exists; the Job controller still enforces the candidate-node rules above
+when dispatching Tasks, so a restored Job may remain Pending without eligible nodes. See the
+[snapshot and restoration contract](../api/reference.md).
+
 ## Task 2: Check Cluster Capacity
 
-1. In cluster details, review total and offline Workers and running Jobs.
-2. Compare the cloud compute, edge compute, and robot resource groups.
+1. In cluster details, use **Overview** to review total and offline Workers and running Jobs.
+2. Select **Node resources** to compare cloud compute, edge compute, and robot resource groups.
 3. Filter or search the Worker list to find the required hardware.
+
+**Overview** pairs the metric summary with a cluster facts list: cluster ID, access
+status and its reported reason, management namespace with any namespace conflict,
+node runtimes, healthy service nodes when the access status reports them, and the
+description. Access status describes connectivity only; credential validity is not
+derived from it and is reported separately in Access management.
+
+Administrators create clusters from the cluster list in a floating dialog; there
+is no standalone creation navigation item.
+Creation declares either access mode without automatic signing, Nodes or Agent
+installation. Deployment defaults and credential delivery are only needed when an
+administrator explicitly issues credentials in Access management.
+
+The **Access management** tab uses a compact access summary above one credential
+table; add-credential, search, status filter and refresh live in the table toolbar.
+Unsupported row actions are disabled. Expand **About credentials** for details.
+Issuance and material retrieval use the logical `clientId` exposed by
+`ClusterInfo`, not the Cluster CR name shown as `id`; missing or ambiguous identity
+disables issuance and stored-material reads. Provisioning and its limitations are
+described in [node service access](../admin-guide/node-service-access.md). Empty
+clusters remain visible without creating placeholder Nodes. Regular users do not
+receive issuance controls; Gateway authorization remains the security boundary.
 
 ![Cluster detail](../images/ui/first-login-cluster-detail.png)
 
+### Service access for logs and WebTerminal
+
+Platform administrators can open **Cluster List → target cluster → Service access** and look for the **Current** badge. Only centrally managed Kubernetes clusters support configuration. Other modes show an unavailable message.
+
+- **Standard access** is the default. Gateway reaches the target Pod through the relay.
+- **Direct access (preview)** works when Gateway can reach the target Kubernetes API. Gateway uses that cluster's kubeconfig for Pod logs and WebTerminal. The setting leaves other clusters, SSH login and cross-cluster training traffic unchanged.
+
+Members do not need to upload a credential. Platform administrators can [configure, test or restore standard access](../deployment.md#optional-direct-cluster-access-preview).
+
 ## Task 3: Inspect a Worker
+
+Administrator node details separate **Overview**, **Management properties** and
+**Data-plane metadata**. Description edits and backend metadata operations have
+different ownership and persistence boundaries; see [Node management](../admin-guide/nodes.md).
 
 1. Select a Worker from the cluster details or open **Nodes** and search for it.
 2. Confirm that it is online and schedulable.
 3. Review its access mode, operating system, architecture, and Agent version.
 4. Review CPU, memory, and GPU resource declarations. `capacity` is physical inventory; `allocatable` is the scheduler-declared amount after reservations; `used` is the sum of scheduled non-terminal Pod requests. The console labels these separately as **Allocatable**, **Scheduled allocation**, and **Scheduling available**; only `allocatable - used` is scheduling availability. These fields are not real-time hardware utilization.
-5. The console shows filesystem **monitored usage** as a separate observational value, never as scheduling capacity. Resource pressure is reported by the `ResourcePressure` Condition; the console does not infer pressure by thresholding monitoring samples.
+5. The console shows filesystem **monitored usage** as a separate observational value, never as scheduling capacity. Placement follows the `ResourcePressure` Condition alone. The disk reminder is a display-layer hint with a wider trigger: it appears when `ResourcePressure=True`, when the Agent reports `status.diskPressure=true`, or when monitored usage reaches 90%. The node detail page and the node column of a Job's Worker list apply that same rule, so a node reads the same on both pages; a reminder raised by the 90% sample alone does not change the Node's `Schedulable` decision.
 6. Check the Jobs and Workers already placed on the node. The node list task summary and the node detail Worker list both count Pods scheduled to the node that have not reached a terminal phase (`Succeeded` or `Failed`), so a Worker that is briefly `Pending` during startup or a restart still appears in both places.
 
 Use **Refresh** on the Nodes page to update the full filtered node list in place. During the request, the current rows remain visible under a dimmed loading mask with a centered spinner, while the surrounding page keeps its position.
 
 ![Node detail](../images/ui/first-login-node-detail.png)
 
-!!! note "Node categories"
-The platform groups Workers using RLark category labels for cloud, edge, and robot resources. A node enters the Worker view once it is managed by RLark (`rlark.io/enabled=true`); its Kubernetes role does not affect visibility, so an operator can manage a control-plane node and see it alongside the other Workers.
+### Node categories and visibility
+
+The console groups Workers using management descriptions and legacy category
+values. A node enters the Worker view once it is managed by RLark
+(`rlark.io/enabled=true`); its Kubernetes role does not affect visibility, so an
+operator can manage a control-plane node and see it alongside the other Workers.
+
+The console reads descriptions and categories with the same rules as the Gateway
+description resolver. Description presence is checked in `metadata.annotations`,
+legacy `metadata.labels`, then `status.observedNodeLabels`; an explicit empty value
+stops fallback, and GPU or device model keys use `rlark.io/model` only when their
+dedicated key is absent. Canonical category booleans form one complete source;
+otherwise the first map containing category keys is used without merging sources.
+Malformed category values display a parse error and never infer `cloud` from GPU
+resources. Management properties include `rlark.io/region`; **Remove override**
+deletes a management annotation and restores compatibility reads, which is distinct
+from clearing a field to an explicit empty value. Do not store credentials, private
+keys or other secrets in management properties or data-plane annotations. Grouping
+in the console does not establish placement eligibility; confirm observed
+capabilities and the backend selector result before submitting a Job. Description
+keys and matching rules are in the
+[API reference](../api/reference.md#effective-descriptions-and-placement);
+administrator editing and explicit clearing are in
+[Node management](../admin-guide/nodes.md#editing-administrator-metadata).
+
+The resource picker submits selected management Node names as
+`kubernetes.io/hostname` selector values. They are not guaranteed to equal the
+observed native hostname labels. If they differ, verify and correct the submitted
+selector against `status.observedNodeLabels` before starting the Job; selecting a
+Worker in the console alone does not guarantee a match.
 
 ## Node State and Field Ownership
 

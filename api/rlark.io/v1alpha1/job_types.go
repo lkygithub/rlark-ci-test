@@ -30,7 +30,9 @@ type JobTag struct {
 }
 
 type JobSpec struct {
-	Domain string `json:"domain,omitempty"`
+	// DomainID is the stable network identifier. Domain retains the legacy lookup name.
+	DomainID string `json:"domainId,omitempty"`
+	Domain   string `json:"domain,omitempty"`
 	// Setting spec.suspended to true starts an orderly stop without deleting the Job resource. The Job becomes Stopped and is archived into the persistence backend after ArchiveTTL (default 5 minutes), while the Job CR is deleted from kcp. Starting the Job via POST /jobs/:name/start restores it from the persistence backend with the same name and spec but a new Kubernetes UID.
 	Suspended    bool              `json:"suspended,omitempty"`
 	Tasks        []JobTaskTemplate `json:"tasks,omitempty"`
@@ -50,6 +52,10 @@ func (s *JobTaskStatus) SetMessage(m string)  { s.Message = m }
 
 type JobStatus struct {
 	Phase JobPhase `json:"phase,omitempty"`
+	// LastStatusChangeTime 记录 Job status phase 最近一次变更的时间。
+	// 与 Node status.LastStatusChangeTime 语义一致，用于 phase_duration_seconds
+	// 指标计算阶段耗时；同时也是消费者判断 status 是否有过更新的时间锚点。
+	LastStatusChangeTime *metav1.Time `json:"lastStatusChangeTime,omitempty"`
 	// ObservedGeneration 是 Job 控制器最近一次完成调谐时所观测到的
 	// metadata.generation。它是控制器契约而非 API Server 保证：消费者在读取
 	// phase / conditions 之前，应比较本字段与 metadata.generation 以识别过期状态。

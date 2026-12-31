@@ -6,6 +6,9 @@ IMAGE_TAG       ?= $(VERSION)
 BUILDX_PLATFORMS ?= linux/amd64
 GO_BASE_IMAGE   ?= golang:1.26-alpine
 RUNTIME_BASE_IMAGE ?= ubuntu:22.04
+# Optional Go module overrides; empty leaves the Dockerfile defaults in effect.
+GOPROXY         ?=
+GOSUMDB         ?=
 GOOS    ?= linux
 GOARCH  ?= amd64
 
@@ -41,9 +44,10 @@ fmt: ## Format Go (gofmt)
 
 ##@ Go targets
 
-.PHONY: all build
+.PHONY: all build build-core
 all: build ## Build all binaries (default)
 build: $(SERVER_BIN) $(CONTROLLER_MANAGER_BIN) $(GATEWAY_BIN) $(AGENT_BIN) $(NETWORK_SIDECAR_BIN) $(RLARKADM_BIN) $(RLARK_TOOLS_BIN) ## Build all binaries
+build-core: $(SERVER_BIN) $(CONTROLLER_MANAGER_BIN) $(AGENT_BIN) $(NETWORK_SIDECAR_BIN) $(RLARK_TOOLS_BIN) ## Build only core binaries
 
 .PHONY: $(SERVER_BIN)
 $(SERVER_BIN): ## Build server binary
@@ -55,7 +59,7 @@ $(CONTROLLER_MANAGER_BIN): ## Build controller-manager binary
 
 .PHONY: $(GATEWAY_BIN)
 $(GATEWAY_BIN): ## Build gateway binary
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o bin/$@ ./cmd/$@/...
+	$(MAKE) -C ../rlark-gateway gateway OUTPUT_DIR=$(CURDIR)/bin GOOS=$(GOOS) GOARCH=$(GOARCH) VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) LDFLAGS="$(LDFLAGS)"
 
 .PHONY: $(AGENT_BIN)
 $(AGENT_BIN): ## Build agent binary
@@ -67,18 +71,29 @@ $(NETWORK_SIDECAR_BIN): ## Build network-sidecar binary
 
 .PHONY: $(RLARKADM_BIN)
 $(RLARKADM_BIN): ## Build rlarkadm binary
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o bin/$@ ./cmd/$@
+	$(MAKE) -C ../rlarkadm rlarkadm OUTPUT_DIR=$(CURDIR)/bin GOOS=$(GOOS) GOARCH=$(GOARCH) VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) LDFLAGS="$(LDFLAGS)"
+
+.PHONY: rlark-upgrade
+rlark-upgrade: ## Build the administration upgrade worker (compatibility entry point)
+	$(MAKE) -C ../rlarkadm rlark-upgrade OUTPUT_DIR=$(CURDIR)/bin GOOS=$(GOOS) GOARCH=$(GOARCH) VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) LDFLAGS="$(LDFLAGS)"
+
+.PHONY: rlarkctl
+rlarkctl: ## Build the administration Server CLI (compatibility entry point)
+	$(MAKE) -C ../rlarkadm rlarkctl OUTPUT_DIR=$(CURDIR)/bin GOOS=$(GOOS) GOARCH=$(GOARCH) VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) LDFLAGS="$(LDFLAGS)"
 
 .PHONY: $(RLARK_TOOLS_BIN)
 $(RLARK_TOOLS_BIN): ## Build rlark-tools binary
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o bin/$@ ./cmd/rlark-tools
 
-.PHONY: vet test clean
+.PHONY: vet test test-tenancy clean
 vet: ## Run go vet
 	go vet ./...
 
 test: ## Run tests
 	go test -v -count=1 ./...
+
+test-tenancy: ## Run tenancy-focused tests against a real PostgreSQL container (requires Docker); omits -short
+	go test -v -count=1 ./pkg/db/... ./pkg/tenant/...
 
 ##@ envtest
 
@@ -86,22 +101,30 @@ test: ## Run tests
 # the controller-runtime version in go.mod, so the downloaded control-plane
 # binaries stay compatible with pkg/envtest.
 # The control-plane archive is fetched from GitHub releases; set HTTPS_PROXY if
-# that host is unreachable from the build environment.
+# that host is unreachable from the build environment, or explicitly opt into
+# a trusted GitHub URL-prefix proxy with ENVTEST_GH_PROXY (empty by default).
 SETUP_ENVTEST_VERSION ?= release-0.24
 ENVTEST_K8S_VERSION   ?= 1.34.1
+ENVTEST_GH_PROXY      ?=
 LOCALBIN              := $(CURDIR)/bin
 SETUP_ENVTEST         := $(LOCALBIN)/setup-envtest
+
+ifeq ($(strip $(ENVTEST_GH_PROXY)),)
+ENVTEST_USE = "$(SETUP_ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path
+else
+ENVTEST_USE = go run ./cmd/envtest-proxy --proxy "$(ENVTEST_GH_PROXY)" --tool "$(SETUP_ENVTEST)" --version "$(ENVTEST_K8S_VERSION)" --bin-dir "$(LOCALBIN)"
+endif
 
 .PHONY: setup-envtest test-envtest
 setup-envtest: ## Install setup-envtest and download envtest control-plane binaries into bin/
 	@mkdir -p $(LOCALBIN)
 	@test -x $(SETUP_ENVTEST) || \
 		GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION)
-	@$(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path >/dev/null
+	@$(ENVTEST_USE) >/dev/null
 
 test-envtest: setup-envtest ## Run tests against a real API server (envtest); omits -short
-	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-		go test -v -count=1 ./...
+	@assets="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -i -p path)" || exit $$?; \
+		KUBEBUILDER_ASSETS="$$assets" go test -v -count=1 ./...
 
 clean: ## Clean Go cache and bin/
 	go clean -cache
@@ -110,36 +133,22 @@ clean: ## Clean Go cache and bin/
 ##@ Docker
 
 .PHONY: docker-build docker-push
-docker-build: ## Build rlark image and load into local docker
-	docker buildx build \
-		--platform $(BUILDX_PLATFORMS) \
-		--load \
+docker-build docker-push: ## Build the core-only rlark image (load or push)
+	docker buildx build --platform $(BUILDX_PLATFORMS) \
+		$(if $(filter docker-push,$@),--push,--load) \
 		--build-arg GO_BASE_IMAGE=$(GO_BASE_IMAGE) \
 		--build-arg RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) \
-		-t $(REGISTRY)/rlark:$(IMAGE_TAG) \
-		-f Dockerfile \
-		../..
-
-docker-push: ## Build rlark image and push to registry
-	docker buildx build \
-		--platform $(BUILDX_PLATFORMS) \
-		--push \
-		--build-arg GO_BASE_IMAGE=$(GO_BASE_IMAGE) \
-		--build-arg RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) \
-		-t $(REGISTRY)/rlark:$(IMAGE_TAG) \
-		-f Dockerfile \
-		../..
+		$(if $(GOPROXY),--build-arg GOPROXY=$(GOPROXY)) \
+		$(if $(GOSUMDB),--build-arg GOSUMDB=$(GOSUMDB)) \
+		--build-arg VERSION=$(VERSION) \
+		--build-arg COMMIT=$(COMMIT) \
+		--build-arg BUILD_TIME=$(BUILD_TIME) \
+		-t $(REGISTRY)/rlark:$(IMAGE_TAG) -f Dockerfile ../..
 
 .PHONY: docker-upgrade-push
-docker-upgrade-push: ## Build rlark-upgrade image and push to registry
-	docker buildx build \
-		--platform $(BUILDX_PLATFORMS) \
-		--push \
-		--build-arg GO_BASE_IMAGE=$(GO_BASE_IMAGE) \
-		--build-arg RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) \
-		-t $(REGISTRY)/rlark-upgrade:$(IMAGE_TAG) \
-		-f Dockerfile.upgrade \
-		../..
+docker-upgrade-push: ## Build unified rlarkadm image and push (compatibility target)
+	$(MAKE) -C ../rlarkadm docker-upgrade-push REGISTRY=$(REGISTRY) IMAGE_TAG=$(IMAGE_TAG) BUILDX_PLATFORMS=$(BUILDX_PLATFORMS) GO_BASE_IMAGE=$(GO_BASE_IMAGE) RUNTIME_BASE_IMAGE=$(RUNTIME_BASE_IMAGE) GOPROXY=$(GOPROXY) GOSUMDB=$(GOSUMDB)
+
 
 ##@ Help
 
@@ -155,3 +164,5 @@ help: ## Show this help
 	@echo "  BUILDX_PLATFORMS     Multi-arch targets (default: linux/amd64)"
 	@echo "  GO_BASE_IMAGE        Go builder image (default: golang:1.26-alpine)"
 	@echo "  RUNTIME_BASE_IMAGE   Runtime base image (default: ubuntu:22.04)"
+	@echo "  GOPROXY              Go module proxy for image builds (default: Dockerfile value)"
+	@echo "  GOSUMDB              Go checksum database for image builds (default: Dockerfile value)"

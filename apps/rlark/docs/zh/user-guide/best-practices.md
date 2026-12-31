@@ -39,14 +39,14 @@
 - **在线状态**：节点是否就绪
 - **调度状态**：节点是否可调度（非 Cordon）
 - **GPU 数量和型号**：节点是否满足任务 GPU 需求
-- **标签**：应用了哪些标签（如 `rlark.io/node-category`、`rlark.io/gpu-model`）
+- **描述与原生标签**：分类和硬件描述需与后端观察标签分开检查，见[节点分类](clusters-nodes.md)。
 
 点击节点查看详细资源使用：
 
 ![节点详情](../../images/ui/first-login-node-detail.png)
 
 !!! tip "记录节点选择条件"
-    记下你要使用的精确标签键值对。例如：`rlark.io/node-category=cloud`、`rlark.io/gpu-model=A100`。
+    记录准确的 selector 键和值，例如 `rlark.io/node-category-cloud=true`、`rlark.io/gpu-model=A100`。这些是已登记的描述谓词；普通自定义键匹配观察原生 labels，见[匹配契约](../api/reference.md)。
 
 ---
 
@@ -58,7 +58,7 @@ SSH 密钥让你可以连接到 Worker 进行调试和检查。
 
 1. 进入用户菜单中的 **SSH 公钥**
 2. 点击 **添加 SSH 公钥**
-3. 输入便于识别的名称（如 `my-workstation`）
+3. 输入本租户内的 SSH 注册名，例如 `my-workstation`
 4. 粘贴公钥内容（如 `~/.ssh/id_ed25519.pub`）
 
 ```bash
@@ -141,7 +141,7 @@ ssh-keygen -t ed25519 -C "rlark-training"
    | 字段 | 说明 |
    |------|------|
    | **集群** | 选择该角色使用的集群 |
-   | **节点选择** | 添加标签限定目标节点（如 `rlark.io/gpu-model=A100`） |
+    | **节点选择** | 匹配描述或观察原生 labels（如 `rlark.io/gpu-model=A100`） |
    | **已选节点数** | 必须等于该角色预期的 Worker 数量 |
    | **GPU** | 每个 Worker 的 GPU 数量 |
    | **镜像** | 完整镜像地址，带版本 tag 或 digest |
@@ -153,7 +153,7 @@ ssh-keygen -t ed25519 -C "rlark-training"
    | 设置 | 说明 |
    |------|------|
    | **Header 角色** | 必须是恰好有 1 个 Worker 的角色 |
-   | **网络域** | 自动使用按名称排序后的第一个已配置网络域；未配置时不写入 |
+   | **网络域** | 跨集群启动 Worker 前，先检查[任务网络设置](jobs.md) |
    | **SSH 公钥** | 选择注入 Worker 的公钥 |
    | **运行脚本** | Ray 就绪后执行的主命令 |
    | **TensorBoard 目录** | 容器内 TensorBoard 日志路径 |

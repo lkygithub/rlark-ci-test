@@ -17,6 +17,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
@@ -174,7 +175,7 @@ func (r *Reconciler) reconcileJob(
 				if err := r.Patch(ctx, &job, client.MergeFrom(before)); err != nil {
 					return nil, fmt.Errorf("patch Job %s: %w", jobName, err)
 				}
-				logger.Info("Updated Job for workflow", "job", jobName, "workflowJob", jt.Name)
+				logger.Info("Updated Job for workflow", "jobName", jobName, "workflowJob", jt.Name)
 			}
 		}
 		return &job, nil
@@ -200,7 +201,7 @@ func (r *Reconciler) reconcileJob(
 		return &job, nil
 	}
 
-	logger.Info("Created Job for workflow", "job", jobName, "workflowJob", jt.Name)
+	logger.Info("Created Job for workflow", "jobName", jobName, "workflowJob", jt.Name)
 	newJob.Status.Phase = rlarkv1alpha1.JobPhasePending
 	return newJob, nil
 }
@@ -268,25 +269,35 @@ func (r *Reconciler) ensureJobOwnership(ctx context.Context, wf *rlarkv1alpha1.W
 	if err != nil {
 		return fmt.Errorf("job %s ownership conflict: %w", job.Name, err)
 	}
-	if !decision.Legacy() {
+	before := job.DeepCopy()
+	// Proven ownership is not proof of the current metadata format: a Job
+	// written by an earlier control plane can carry a complete owner reference
+	// and still hold the Workflow name verbatim in its label without the
+	// parent-name annotation. Converge those keys on every reconcile so the
+	// prune path's selector and every name reader see the canonical form.
+	changed := utils.ApplyOwnedMetadata(job, map[string]string{
+		workflowLabel: utils.ParentLabelValue(wf.Name),
+	}, map[string]string{
+		utils.ParentUIDAnnotation:                 string(wf.UID),
+		utils.ChildTemplateAnnotation:             template,
+		utils.ParentNameAnnotation(workflowLabel): wf.Name,
+	})
+	// Only a Job proven by its legacy label alone still needs the reference, so
+	// repeated reconciles of an already adopted Job submit no write.
+	if !workflowParentRef(wf).Controls(job) {
+		if err := ctrl.SetControllerReference(wf, job, r.Scheme); err != nil {
+			return fmt.Errorf("adopt Job %s: %w", job.Name, err)
+		}
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	before := job.DeepCopy()
-	// Backfill the Workflow label as well, so the adopted Job stays
-	// discoverable by the label selector the prune path lists with.
-	if job.Labels == nil {
-		job.Labels = map[string]string{}
-	}
-	job.Labels[workflowLabel] = wf.Name
-	job.Annotations = utils.MergeAnnotations(job.Annotations, map[string]string{
-		utils.ParentUIDAnnotation: string(wf.UID), utils.ChildTemplateAnnotation: template,
-	})
-	if err := ctrl.SetControllerReference(wf, job, r.Scheme); err != nil {
-		return fmt.Errorf("adopt Job %s: %w", job.Name, err)
-	}
 	if err := r.Patch(ctx, job, client.MergeFrom(before)); err != nil {
-		return fmt.Errorf("adopt Job %s: %w", job.Name, err)
+		return fmt.Errorf("converge ownership metadata on Job %s: %w", job.Name, err)
 	}
+	log.FromContext(ctx).V(1).Info("Converged Job ownership metadata",
+		"job", job.Name, "ownership", decision.Ownership, "reason", decision.Reason)
 	return nil
 }
 
@@ -294,7 +305,7 @@ func (r *Reconciler) reconcileWithStateMachine(
 	ctx context.Context,
 	wf *rlarkv1alpha1.Workflow,
 ) (bool, error) {
-	logger := log.FromContext(ctx).WithValues("workflow", wf.Name)
+	logger := log.FromContext(ctx)
 
 	// An invalid Spec cannot be fixed by retrying: record the conclusion in the
 	// Validated condition and enter Failed instead of requeueing forever.
@@ -393,6 +404,20 @@ func (r *Reconciler) reconcileWithStateMachine(
 		return changed, nil
 	}
 
+	suspended := r.tenantSuspended(ctx, wf, log.FromContext(ctx))
+	if markWorkflowTenantSuspended(wf, suspended) {
+		changed = true
+	}
+	if suspended {
+		// A suspended tenant may not receive new Jobs. Returning before
+		// reconcileDAG keeps derivation off without touching the Jobs already
+		// running, which the tenant suspend policy decides separately.
+		if markWorkflowProgress(wf) {
+			changed = true
+		}
+		return changed, nil
+	}
+
 	if wf.Status.Phase == rlarkv1alpha1.WorkflowPhaseRunning {
 		dagChanged, err := r.reconcileDAG(ctx, wf, log.FromContext(ctx))
 		if err != nil {
@@ -427,6 +452,59 @@ const (
 	workflowReasonSpecValidated = "SpecValidated"
 	workflowReasonInvalidDAG    = "InvalidJobDAG"
 )
+
+// workflowConditionTenantSuspended records that Job derivation is paused
+// because the owning tenant forbids new workloads. It is withdrawn, not set to
+// False, once the tenant allows them again, so "no longer gated" stays
+// distinguishable from "gate evaluated and failed".
+const workflowConditionTenantSuspended = "TenantSuspended"
+
+// workflowReasonTenantSuspended is the reason recorded with the
+// TenantSuspended condition.
+const workflowReasonTenantSuspended = "TenantSuspended"
+
+// tenantSuspended reports whether Job derivation must stop because the owning
+// tenant forbids new workloads. The decision itself belongs to the tenant
+// administration owner behind tenant.WorkloadGate; the core only applies it.
+// Only a positive answer blocks derivation: an unknown answer (a missing tenant
+// or a store failure) is logged and treated as not suspended, because one store
+// outage must not freeze every Workflow forever. A nil gate means tenant
+// administration is not configured and nothing is blocked.
+func (r *Reconciler) tenantSuspended(ctx context.Context, wf *rlarkv1alpha1.Workflow, logger logr.Logger) bool {
+	if r.WorkloadGate == nil {
+		return false
+	}
+	tenantID := tenant.IDOf(wf)
+	stop, err := r.WorkloadGate.StopNewWorkloads(ctx, tenantID)
+	if err != nil {
+		logger.V(1).Info("cannot read tenant; Job derivation stays enabled", "tenant", tenantID, "error", err.Error())
+		return false
+	}
+	return stop
+}
+
+// markWorkflowTenantSuspended publishes the TenantSuspended condition while
+// derivation is gated and withdraws it afterwards. It returns whether the
+// Workflow object changed.
+func markWorkflowTenantSuspended(wf *rlarkv1alpha1.Workflow, suspended bool) bool {
+	if !suspended {
+		return sharedreconcile.ApplyConditionMutations(&wf.Status.Conditions, wf.Generation,
+			[]sharedreconcile.ConditionMutation{{
+				Condition: metav1.Condition{Type: workflowConditionTenantSuspended},
+				Remove:    true,
+			}})
+	}
+	return sharedreconcile.ApplyConditionMutations(&wf.Status.Conditions, wf.Generation,
+		[]sharedreconcile.ConditionMutation{{
+			Condition: metav1.Condition{
+				Type:               workflowConditionTenantSuspended,
+				Status:             metav1.ConditionTrue,
+				Reason:             workflowReasonTenantSuspended,
+				Message:            "The owning tenant does not allow new workloads; no new Jobs are derived.",
+				ObservedGeneration: wf.Generation,
+			},
+		}})
+}
 
 // markWorkflowInvalid marks the Workflow as Failed due to an invalid spec and
 // records the reason in a "Validated" condition. It returns whether the

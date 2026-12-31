@@ -13,6 +13,7 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/auth/cert"
 	"github.com/rlinf/rlark/apps/rlark/pkg/common"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
+	"github.com/rlinf/rlark/apps/rlark/pkg/security"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -79,17 +80,18 @@ func (s *Server) loadTLSConfig(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) createAndStoreTLSConfig(ctx context.Context, ca *cert.Data) error {
-	// 生成一个新的 TLS 证书，并且使用 CA 进行签名，然后保存到 Kubernetes Secret 中。
-
+func issueServingPair(ca *cert.Data, domains []string) ([]byte, []byte, error) {
 	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		return fmt.Errorf("generate TLS cert key: %w", err)
+		return nil, nil, fmt.Errorf("generate TLS cert key: %w", err)
 	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	commonName := "rlark-server"
-	if len(s.config.TLSDomains) > 0 {
-		commonName = s.config.TLSDomains[0]
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, nil, err
+	}
+	commonName := ""
+	if len(domains) > 0 {
+		commonName = domains[0]
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -102,16 +104,27 @@ func (s *Server) createAndStoreTLSConfig(ctx context.Context, ca *cert.Data) err
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		PublicKey:   leafKey.Public(),
-		DNSNames:    s.config.TLSDomains,
+		DNSNames:    domains,
 	}
 
 	certPEM, err := ca.SignX509Certificate(template)
 	if err != nil {
-		return fmt.Errorf("sign TLS certificate: %w", err)
+		return nil, nil, fmt.Errorf("sign TLS certificate: %w", err)
 	}
 	keyPEM, err := cert.EncodePrivateKeyToPEM(leafKey)
 	if err != nil {
-		return fmt.Errorf("encode TLS private key: %w", err)
+		return nil, nil, fmt.Errorf("encode TLS private key: %w", err)
+	}
+
+	return certPEM, keyPEM, nil
+}
+
+func (s *Server) createAndStoreTLSConfig(ctx context.Context, ca *cert.Data) error {
+	// 生成一个新的 TLS 证书，并且使用 CA 进行签名，然后保存到 Kubernetes Secret 中。
+
+	certPEM, keyPEM, err := issueServingPair(ca, s.config.TLSDomains)
+	if err != nil {
+		return err
 	}
 
 	data := map[string][]byte{
@@ -215,11 +228,11 @@ func (s *Server) signAdminCert(ctx context.Context) error {
 
 	// 生成一个新的 Admin 证书，并且使用第一个 CA 进行签名。
 	// 证书用于其他内部组件访问服务器的 API，具有管理员权限。
-	signType, meta, err := s.parseSignRequest(&SignRequest{Role: "admin"})
+	identity, err := s.issuanceIdentity(security.CertificateIssue{Profile: "admin"})
 	if err != nil {
 		return fmt.Errorf("parse sign request: %w", err)
 	}
-	certData, err := cert.Sign(&s.ca[0], signType, meta)
+	certData, err := cert.SignIdentity(&s.ca[0], identity)
 	if err != nil {
 		return fmt.Errorf("sign admin certificate: %w", err)
 	}

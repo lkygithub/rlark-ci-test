@@ -31,6 +31,8 @@
 
 /* Cluster and node management layers. */
 @import "./styles/clusters/management.css";
+@import "./styles/clusters/enrollment.css";
+@import "./styles/nodes/metadata-editor.css";
 @import "./styles/nodes/category-table.css";
 
 /* Storage layers. */
@@ -41,7 +43,6 @@
 @import "./styles/nodes/detail-panel-overrides.css";
 @import "./styles/admin/dashboard.css";
 @import "./styles/auth/admin-login.css";
-@import "./styles/components/dag-editor.css";
 
 /* Resource-level responsive overrides. */
 @import "./styles/overrides/resource-responsive.css";
@@ -54,3 +55,8 @@
 /* Final component and job editing layers. */
 @import "./styles/components/tag-and-filter.css";
 @import "./styles/jobs/tags-and-editing.css";
+
+/* Tenant console layers. */
+@import "./styles/tenant.css";
+@import "./styles/account.css";
+@import "./styles/admin/tenants.css";

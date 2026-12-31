@@ -8,6 +8,8 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:path=domains,scope=Cluster,shortName=rldomain
 // +kubebuilder:printcolumn:name="CIDR",type=string,JSONPath=`.spec.cidr`
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.id) || self.spec.id == self.metadata.name",message="domain id must match the canonical object name"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || !has(oldSelf.spec.id) || (has(self.spec) && has(self.spec.id))",message="domain id cannot be removed"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type Domain struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -17,7 +19,35 @@ type Domain struct {
 }
 
 type DomainSpec struct {
+	// ID is the stable network identifier. On canonical objects it is also the Kubernetes lookup key.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="domain id is immutable"
+	ID   string `json:"id,omitempty"`
 	CIDR string `json:"cidr,omitempty"`
+	// SSHCACert is the optional dedicated signing CA's PEM X.509 certificate.
+	// It must be configured together with SSHCAKey. When both are absent, the
+	// Server's shared client CA is used. Invalid dedicated configuration denies
+	// signing and authentication instead of falling back to the shared CA.
+	// +optional
+	SSHCACert string `json:"sshCACert,omitempty"`
+	// SSHCAKey is the dedicated signing CA's matching PEM private key. It is
+	// sensitive signing material: readers of Domain can read this key. It must
+	// never be distributed through DomainPeer or exposed in logs.
+	// +optional
+	SSHCAKey string `json:"sshCAKey,omitempty"`
+	// DisabledClusterIDs identifies clusters denied access to this Domain by
+	// stable Cluster business ID, not namespace or display name. Controllers
+	// derive peer-key denials from the disabled clusters' current credentials;
+	// historical keys are not covered.
+	// +optional
+	// +listType=set
+	DisabledClusterIDs []string `json:"disabledClusterIDs,omitempty"`
+	// DeniedPeerPublicKeyFingerprints manually denies SSH leaf public keys in
+	// SHA256 fingerprint format (ssh.FingerprintSHA256). These are fingerprints
+	// of Certificate.Key, not the signing CA's SignatureKey. Manual denials
+	// remain independent of cluster disablement and survive cluster re-enabling.
+	// +optional
+	// +listType=set
+	DeniedPeerPublicKeyFingerprints []string `json:"deniedPeerPublicKeyFingerprints,omitempty"`
 }
 
 type DomainIPAllocation struct {

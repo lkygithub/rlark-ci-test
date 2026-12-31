@@ -20,12 +20,12 @@ import (
 	kubernetesruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes"
 	"github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/runtime/kubernetes/supervision"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/binding"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/coordination/coordinator"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/environment"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/binding"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/coordination/coordinator"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/environment"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
@@ -45,28 +45,30 @@ type workloadImplementationRegistry interface {
 // KubernetesExecutionConfig freezes the trusted images and lowering options
 // used by one Kubernetes Task assembly. It is not Task-supplied configuration.
 type KubernetesExecutionConfig struct {
-	Image                     string
-	TensorBoardImage          string
+	Image            string
+	TensorBoardImage string
+	// RestartableInitContainers is a resolved capability, not a user wish. Agent
+	// assembly resolves it from the configured sidecar containers mode and the
+	// local API Server version before building the coordinator.
 	RestartableInitContainers bool
 }
 
 // KubernetesExecutionConfigFromEnvironment interprets the existing environment
 // settings once at the Agent startup boundary, preserving their defaults.
 func KubernetesExecutionConfigFromEnvironment(image string) KubernetesExecutionConfig {
-	return KubernetesExecutionConfig{
-		Image: image, TensorBoardImage: configuredTensorBoardImage(),
-		RestartableInitContainers: os.Getenv("KUBERNETES_SUPPORT_SIDECAR_FEATURE") != "false",
-	}
+	return KubernetesExecutionConfig{Image: image, TensorBoardImage: configuredTensorBoardImage()}
 }
 
 func newKubernetesExecutionCoordinator(ctx context.Context, kubeClient client.Client, config KubernetesExecutionConfig) (*coordinator.Coordinator, error) {
 	if kubeClient == nil {
 		return nil, fmt.Errorf("local Kubernetes client is required")
 	}
-	// StaticProvider currently places every realizable Task in the historical
-	// data-plane namespace. TODO(environment): resolve per-tenant placement as an
-	// explicit environment binding when a persistent tenant provider is added.
-	namespace := func(agentruntime.TaskIdentity) string { return tenant.DefaultNamespace }
+	// Both the Adapter and Runtime use the identity frozen by the Host. An
+	// invalid ID yields no target, which both consumers reject.
+	namespace := func(task agentruntime.TaskIdentity) string {
+		name, _ := tenant.WorkloadNamespace(task.TenantID)
+		return name
+	}
 	provider := kubernetesruntime.New(kubeClient, kubeClient.Scheme(), namespace)
 	runtimeInfo, err := provider.Info(ctx)
 	if err != nil {
@@ -145,11 +147,19 @@ func NewKubernetesHost(controller *Controller, execution *coordinator.Coordinato
 	bundle := host.Bundle{
 		RuntimeSelector: selector,
 		Decoder:         host.TaskDecoderFunc(compatibility.DecodeTask),
-		Executor:        host.CoordinatorExecutor{Coordinator: execution, Selector: selector},
+		Executor:        placementExecutor{CoordinatorExecutor: host.CoordinatorExecutor{Coordinator: execution, Selector: selector}, local: controller.LocalKubeClient},
 		Implementations: implementations,
 		Lifecycle:       kubernetesLifecycle{controller: controller},
-		AfterExecution:  controller.recordVerifiedExecution,
+		// Full reconciliation must report the observed Workload state itself.
+		// Targeted fast observation is an optimization, not the only status
+		// source, so a Task observed as Running during a full reconcile is
+		// reported without waiting for a later Runtime root event.
+		StatusFromReconcile: kubernetesWorkloadStatusIntent,
+		AfterExecution:      controller.recordVerifiedExecution,
 		Admit: func(ctx context.Context, input host.LifecycleInput) error {
+			if err := checkLegacyTaskObjects(ctx, controller.LocalKubeClient, input.Snapshot.Identity); err != nil {
+				return err
+			}
 			return execution.AdmitTask(ctx, input.Snapshot)
 		},
 		AdmissionRequired: func(input host.LifecycleInput) bool {

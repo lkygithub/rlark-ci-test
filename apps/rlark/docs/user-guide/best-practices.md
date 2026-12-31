@@ -39,14 +39,14 @@ For each node, check:
 - **Online status**: Is the node ready to accept work?
 - **Scheduling status**: Is the node schedulable or cordoned?
 - **GPU count and model**: Does the node have the GPUs your job needs?
-- **Labels**: What labels are applied (e.g., `rlark.io/node-category`, `rlark.io/gpu-model`)?
+- **Descriptions and native labels**: Check category and hardware descriptions separately from observed backend labels; see [Node categories](clusters-nodes.md#node-categories-and-visibility).
 
 Click on a node to see detailed resource usage:
 
 ![Node detail](../images/ui/first-login-node-detail.png)
 
 !!! tip "Record your node selectors"
-    Write down the exact label keys and values you will use as node selectors. For example: `rlark.io/node-category=cloud`, `rlark.io/gpu-model=A100`.
+    Record exact selector keys and values, for example `rlark.io/node-category-cloud=true` and `rlark.io/gpu-model=A100`. These are registered description predicates; ordinary custom keys match observed native labels. See the [matching contract](../api/reference.md#effective-descriptions-and-placement).
 
 ---
 
@@ -58,7 +58,7 @@ SSH keys allow you to connect to your Workers for debugging and inspection.
 
 1. Navigate to **SSH Keys** in the user menu
 2. Click **Add SSH Key**
-3. Provide a memorable name (e.g., `my-workstation`)
+3. Enter an SSH registration name for this tenant (e.g., `my-workstation`)
 4. Paste your public key (e.g., `~/.ssh/id_ed25519.pub`)
 
 ```bash
@@ -141,7 +141,7 @@ Before creating the job, gather the following from your existing RLinf setup:
    | Field | Description |
    |-------|-------------|
    | **Cluster** | Select the cluster for this role |
-   | **Node Selector** | Add labels to target specific nodes (e.g., `rlark.io/gpu-model=A100`) |
+    | **Node Selector** | Match descriptions or observed native labels (e.g., `rlark.io/gpu-model=A100`) |
    | **Selected Nodes** | Must match the expected Worker count for this role |
    | **GPU** | Number of GPUs per Worker |
    | **Image** | Full image path with version tag or digest |
@@ -153,7 +153,7 @@ Before creating the job, gather the following from your existing RLinf setup:
    | Setting | Description |
    |----------|-------------|
    | **Header Role** | Must be the role with exactly 1 Worker |
-   | **Network Domain** | Automatically uses the first configured domain by name; omitted when none is configured |
+   | **Network Domain** | Check the [Job network settings](jobs.md) before starting Workers in multiple clusters |
    | **SSH Key** | Select a key to inject into Workers |
    | **Run Script** | The main command executed after Ray is ready |
    | **TensorBoard Dir** | Path inside the container for TensorBoard logs |
