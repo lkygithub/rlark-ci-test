@@ -11,7 +11,7 @@ import (
 
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	kubernetesobjects "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/compatibility/kubernetes/kubernetesobjects"
-	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/runtime"
+	agentruntime "github.com/rlinf/rlark/apps/rlark/pkg/execution/runtime"
 )
 
 // pushRuntimeReconciler converts a trusted registered workload-root change into
@@ -34,9 +34,14 @@ func newPushRuntimeReconciler(c *Controller, observation kubernetesObservation, 
 }
 
 func (r *pushRuntimeReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	logger := log.FromContext(ctx).WithValues("runtimeRoot", req.NamespacedName, "gvk", r.observation.GVK.String())
+	logger := log.FromContext(ctx).WithValues(
+		"resource", r.observation.GVK.Kind,
+		"namespace", req.Namespace,
+		"name", req.Name,
+		"gvk", r.observation.GVK.String(),
+	)
 	object := r.observation.newObject()
-	if req.Namespace != r.scope.Namespace {
+	if !r.scope.containsNamespace(req.Namespace) {
 		return reconcile.Result{}, nil
 	}
 	if err := r.observedReader.Get(ctx, req.NamespacedName, object); err != nil {
@@ -67,6 +72,12 @@ func (r *pushRuntimeReconciler) enqueueRoot(ctx context.Context, object client.O
 			return reconcile.Result{}, err
 		}
 		logger.V(1).Info("Management Task not found")
+		return reconcile.Result{}, nil
+	}
+	if ok, err := r.scope.verifyTaskPlacement(ctx, r.c.LocalKubeClient, &task, object.GetNamespace()); !ok || err != nil {
+		return reconcile.Result{}, err
+	}
+	if r.scope.TenantNamespaces && (task.UID == "" || object.GetAnnotations()[ManagementTaskUIDAnnotation] != string(task.UID)) {
 		return reconcile.Result{}, nil
 	}
 	if !r.scope.allowsTask(&task) || string(task.Spec.Runtime.Kind) != r.c.AgentType || task.Spec.Workload.Carrier.Type != r.observation.CarrierType || kubernetesobjects.OwnershipForTask(object, &task) == kubernetesobjects.OwnershipConflict {

@@ -2,9 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  canOpenWorkerTerminal,
   buildNodeWorkloads,
   nodeWorkloadKey,
 } from "../dist/test/utils/nodeWorkloads.js";
+
+test("node terminals require a matching creator on the business console", () => {
+  const pod = { crName: "pod-1", creatorID: "u-owner" };
+  assert.equal(canOpenWorkerTerminal(pod, "u-owner", false), true);
+  assert.equal(canOpenWorkerTerminal(pod, "u-other", false), false);
+  assert.equal(canOpenWorkerTerminal(pod, undefined, false), false);
+  assert.equal(canOpenWorkerTerminal({ crName: "pod-1" }, "u-owner", false), false);
+  assert.equal(canOpenWorkerTerminal(pod, undefined, true), true);
+  assert.equal(canOpenWorkerTerminal({ crName: "" }, "u-owner", true), false);
+});
 
 function task(name, job) {
   return { metadata: { name, labels: job ? { "rlinf.io/job": job } : {} } };
@@ -55,6 +66,41 @@ test("counts non-terminal pods and deduplicates their jobs", () => {
     workers: 4,
   });
   assert.equal(workloads["agent-a/node-2"], undefined);
+});
+
+// Controllers write the Job name as a digest label plus a readable annotation.
+// Tasks written before the digest existed still carry the verbatim name in the
+// label, and a Task that only carries the digest has no readable name at all.
+test("resolves job names from the annotation, the legacy label, or not at all", () => {
+  const annotated = {
+    metadata: {
+      name: "rollout-annotated",
+      labels: { "rlinf.io/job": "sha256.0123456789abcdef0123456789abcdef" },
+      annotations: { "rlinf.io/job-name": "job-annotated" },
+    },
+  };
+  const digestOnly = {
+    metadata: {
+      name: "rollout-digest",
+      labels: { "rlinf.io/job": "sha256.fedcba9876543210fedcba9876543210" },
+    },
+  };
+
+  const workloads = buildNodeWorkloads(
+    [annotated, task("rollout-legacy", "job-legacy"), digestOnly],
+    [
+      pod({ node: "node-1", taskName: "rollout-annotated" }),
+      pod({ node: "node-1", taskName: "rollout-legacy" }),
+      pod({ node: "node-1", taskName: "rollout-digest" }),
+    ],
+  );
+
+  // The digest-only Task still contributes a Worker, but contributes no Job
+  // name: a digest is never shown as a name.
+  assert.deepEqual(workloads["agent-a/node-1"], {
+    jobs: ["job-annotated", "job-legacy"],
+    workers: 3,
+  });
 });
 
 test("still counts workers for pods whose Task mirror is missing", () => {

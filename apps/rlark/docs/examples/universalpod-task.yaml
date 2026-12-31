@@ -1,0 +1,34 @@
+# Docker node execution preview; requires explicit node execution opt-in.
+# Replace namespace, tenant identity and nodeName with authorized existing scope.
+apiVersion: rlinf.io/v1alpha1
+kind: Task
+metadata:
+  name: container-group-demo
+  namespace: rlark-example
+  labels:
+    rlark.io/tenant-id: example-tenant
+spec:
+  role: worker
+  runtime:
+    kind: Docker
+  workload:
+    kind: rlinf.io/universal-pod
+    version: v1
+    carrier:
+      type: rlinf.io/universal-pod
+      version: v1
+      parameters:
+        replicas: 2
+    template:
+      spec:
+        restartPolicy: Never
+        nodeName: example-node
+        containers:
+          - name: main
+            image: busybox:1.37
+            imagePullPolicy: Never
+            command: [sh, -c, 'echo main']
+          - name: helper
+            image: busybox:1.37
+            imagePullPolicy: Never
+            command: [sh, -c, 'echo helper']

@@ -32,14 +32,19 @@ func NewPostgresBackend(dbConn *bun.DB) *PostgresBackend {
 
 // Save 保存资源状态（和之前 Syncer 的逻辑一样，upsert 到对应表）。
 func (b *PostgresBackend) Save(ctx context.Context, m db.ResourceModel) error {
-	_, err := b.db.NewInsert().
+	insert := b.db.NewInsert().
 		Model(m).
 		On("CONFLICT (id) DO UPDATE").
 		Set("namespace = EXCLUDED.namespace").
 		Set("name = EXCLUDED.name").
 		Set("uid = EXCLUDED.uid").
-		Set("raw = EXCLUDED.raw").
-		Exec(ctx)
+		Set("raw = EXCLUDED.raw")
+	if _, ok := m.(*db.LatestJobModel); ok {
+		// Finalizer updates for the deleted instance must not resurrect it.
+		// A new Job with the same name owns a different UID.
+		insert = insert.Set("deleted_at = CASE WHEN lj.uid = EXCLUDED.uid THEN lj.deleted_at ELSE EXCLUDED.deleted_at END")
+	}
+	_, err := insert.Exec(ctx)
 	return err
 }
 
@@ -96,4 +101,19 @@ func (b *PostgresBackend) Delete(ctx context.Context, kind, namespace, name stri
 	}
 
 	return store.Delete(ctx, namespace, name)
+}
+
+// HealthProbe executes a real PingContext against PostgreSQL. This is the only
+// reliable way to distinguish "the DB is alive but rejected our query" from
+// "the DB is unreachable". The previous implementation fell back to List("", ...)
+// which Postgres answers with "unsupported resource kind" — a validation error
+// that was then classified as healthy even when the DB was actually unreachable.
+//
+// Returns nil on success or an error wrapping the ping failure.
+func (b *PostgresBackend) HealthProbe(ctx context.Context) error {
+	// bun.DB.PingContext delegates to the underlying sql.DB.PingContext which
+	// opens a connection and executes a simple no-op query, so a network-level
+	// failure surfaces directly instead of being masked by business logic
+	// validation errors.
+	return b.db.PingContext(ctx)
 }

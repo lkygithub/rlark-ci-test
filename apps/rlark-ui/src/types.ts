@@ -1,5 +1,7 @@
 import type { Activity, LayoutDashboard } from "lucide-react";
-import type { JobType, MountType, PullProgressEntry } from "./data";
+import type { Copy } from "./i18n";
+import type { TenantCapability } from "./utils/tenant";
+import type { MountType, PullProgressEntry } from "./data";
 import type { CRDVolume } from "./crdModels";
 
 export type Page =
@@ -7,17 +9,25 @@ export type Page =
   | "clusters-management"
   | "clusters-nodes"
   | "jobs"
-  | "workflows"
   | "domains"
   | "storageClass"
   | "files"
   | "api"
-  | "ssh-keys";
+  | "ssh-keys"
+  | "image-registries"
+  | "users"
+  | "tenant-settings"
+  | "no-tenant";
 
 export type NavParent = {
   id: Page;
   icon: typeof LayoutDashboard;
-  children?: { id: Page; icon: typeof LayoutDashboard }[];
+  children?: {
+    section: string;
+    label: keyof Copy["nav"];
+    icon: typeof LayoutDashboard;
+    capability?: TenantCapability;
+  }[];
 };
 
 export interface ResourceRow {
@@ -29,9 +39,17 @@ export interface ResourceRow {
 
 export interface ClusterSummary {
   id: string;
+  clientId?: string;
+  uid?: string;
+  tenantId?: string;
   agentNamespace: string;
   name: string;
   type: "Cloud" | "Embodied" | "Hybrid" | string;
+  managementMode?: "ClusterAgent" | "NodeOnly";
+  accessStatus?: "True" | "False" | "Unknown";
+  accessReason?: string;
+  healthyServiceNodes?: number;
+  nodeRuntimeCounts?: Record<string, number>;
   region: string;
   location: string;
   phase:
@@ -46,6 +64,8 @@ export interface ClusterSummary {
   onlineNodes: number;
   offlineNodes: number;
   readyNodes?: number;
+  connectedNodes?: number;
+  nodeServiceOnly?: boolean;
   degradedNodes?: number;
   disconnectedNodes?: number;
   unschedulableNodes?: number;
@@ -61,7 +81,11 @@ export interface ClusterSummary {
 }
 
 export interface CRDPod {
-  metadata?: { name?: string; namespace?: string };
+  metadata?: {
+    name?: string;
+    namespace?: string;
+    labels?: Record<string, string>;
+  };
   spec?: {
     taskName?: string;
     taskNamespace?: string;
@@ -92,18 +116,6 @@ export interface CRDDomain {
   };
 }
 
-export interface DAGNode {
-  id: string;
-  name: string;
-  x: number;
-  y: number;
-}
-
-export interface DAGEdge {
-  from: string;
-  to: string;
-}
-
 export interface RoleResource {
   role: string;
   cluster: string;
@@ -113,6 +125,9 @@ export interface RoleResource {
   memory: string;
   gpu: string;
   devices: Array<{ name: string; quantity: string }>;
+  placementDevice?: string;
+  automaticDevice?: string;
+  deviceSelectionEdited?: boolean;
   image: string;
   prepareScript: string;
   envs: Array<{ key: string; value: string }>;
@@ -124,21 +139,10 @@ export interface RoleResource {
     pvcSizeGb: number | "";
     rawVolume?: CRDVolume;
   }>;
+  runtimeMode?: string;
   advanced?: {
     sharedMemorySize?: string;
   };
-}
-
-export interface WorkflowJobDef {
-  id: string;
-  name: string;
-  dependencies: string[];
-  type: JobType;
-  roles: string[];
-  headerRole: string;
-  roleResources: Record<string, RoleResource>;
-  runScript: string;
-  domain: string;
 }
 
 export interface CRDNodeLite {
@@ -150,6 +154,7 @@ export interface CRDNodeLite {
   };
   spec?: {
     unschedulable?: boolean;
+    nodeAnnotations?: Record<string, string>;
   };
   status?: {
     phase?: string;
@@ -165,6 +170,7 @@ export interface CRDNodeLite {
     allocatable?: Record<string, string>;
     used?: Record<string, string>;
     observedNodeLabels?: Record<string, string>;
+    observedNodeAnnotations?: Record<string, string>;
   };
 }
 
@@ -204,6 +210,8 @@ export interface CRDNode {
   kind: string;
   metadata: {
     name: string;
+    uid?: string;
+    resourceVersion?: string;
     namespace?: string;
     // metadata.labels on the management Node CR only receives RLark system
     // labels written by the Agent; it is not a complete mirror of the
@@ -216,6 +224,10 @@ export interface CRDNode {
   };
   spec: {
     agentType?: string;
+    identity?: { id?: string };
+    runtime?: { type?: string };
+    nodeLabels?: Record<string, string>;
+    nodeAnnotations?: Record<string, string>;
     unschedulable?: boolean;
     operations?: Array<{
       id: string;
@@ -223,6 +235,24 @@ export interface CRDNode {
     }>;
   };
   status?: {
+    agentService?: {
+      version?: string;
+      os?: string;
+      architecture?: string;
+      sessionID: string;
+      sequence: number;
+      healthy: boolean;
+      executionSupported: boolean;
+      executionReason: string;
+      reason: string;
+      receivedAt: string;
+    };
+    backendObservation?: {
+      type: string;
+      state: "NotConfigured" | "Available" | "Unavailable";
+      version?: string;
+      reason: string;
+    };
     phase?: string;
     conditions?: Array<{
       type: string;
@@ -237,6 +267,26 @@ export interface CRDNode {
     // this field, not metadata.labels — RLark only writes its own system labels
     // (rlark.io/*) to metadata.labels on the management Node CR.
     observedNodeLabels?: Record<string, string>;
+    // Backend observation, never a fallback for control-plane administrator metadata.
+    observedNodeAnnotations?: Record<string, string>;
+    nodeLabelsStatus?: {
+      observedGeneration?: number;
+      desiredRevision?: string;
+      appliedRevision?: string;
+      state: "Pending" | "Applied" | "Conflict" | "Failed";
+      reason?: string;
+      message?: string;
+      observedAt: string;
+    };
+    nodeAnnotationsStatus?: {
+      observedGeneration?: number;
+      desiredRevision?: string;
+      appliedRevision?: string;
+      state: "Pending" | "Applied" | "Conflict" | "Failed";
+      reason?: string;
+      message?: string;
+      observedAt: string;
+    };
     // drainOperations 是 Node Controller 对每个 Drain 操作的有界进度汇总，
     // 与控制面 nodePhase/drainingCondition 使用同一判定规则。前端据此在
     // Draining Condition 尚未写入时也能立即判断节点是否正在排空。

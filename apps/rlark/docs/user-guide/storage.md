@@ -27,9 +27,17 @@ The Job editor can create two storage choices: a host directory or a PVC-backed 
 
 ## Managing Storage Classes
 
-Open **Storage** to review object-storage configurations, target clusters, providers, and buckets. Creating or updating a storage class stores its declaration in the control plane; the generated rclone CSI StorageClass and Secret are then distributed asynchronously to target clusters. Create the required storage class and wait for delivery before configuring a PVC mount for a Worker.
+Select the tenant before opening Storage. The list, declaration details, and file browser all use that tenant’s declarations. Members with write access can upload and delete files.
+
+If several storage classes share a name, check the `sc-…` ID below the name or search for that ID. Open **File Management** from the matching row. The console uses the selected ID for details, file operations, edits, and deletion. If an old link uses an ambiguous name, reopen the class from the list and bookmark the new link.
+
+Open **Storage** to review object-storage configurations, target clusters, providers, and buckets. Creating or updating a storage class stores its declaration in the control plane; the generated rclone CSI StorageClass and Secret are then distributed asynchronously to target clusters. Create the required storage class and wait for delivery before configuring a PVC mount for a Worker. The class is cluster-scoped. Its CSI credential and the Worker’s PVC are namespaced. On each selected cluster, both use the owning workload tenant’s namespace, `ns-<tenant ID>` or `ns-default`. A workload can select a managed class only when its tenant and CSI credential reference match its placement. Only CSI may use the storage credential. A retained PV that references the credential blocks its automatic removal.
+
+Select the owning tenant to manage a declaration or browse its files. A Viewer can browse and obtain download URLs. Uploads and changes to the declaration require write access in an active tenant.
 
 Before using a storage class, confirm the target cluster has the rclone CSI driver installed and can reach the object storage service. If a PVC remains `Pending`, check the distribution status, driver, credentials, and network connectivity.
+
+Generated StorageClasses include the `allow-other` and `umask=000` mount options. The rclone FUSE mount is established by the root CSI node plugin, and without these options the kernel denies access to any other user, so containers running as a non-root user would fail to read the mount. The simulated POSIX permission bits are opened up because object storage has no POSIX permissions of its own; actual access control remains with the credentials bound to the storage class. StorageClasses distributed before these options were introduced pick them up the next time the storage class is updated through the platform; running Pods apply new mount options only after the Pod is recreated.
 
 > **Screenshot note:** Screenshots are from an example environment. Resource names and data are illustrative; your environment will differ.
 
@@ -65,4 +73,4 @@ An existing PVC reference must include `claimName`, and the claim must already e
 
 ## API Equivalent
 
-Use StorageClass, provider, and object-file endpoints described in the [Storage API](../storage-api.md).
+The same storage class, provider, and bucket-file operations are available over HTTP. The request and response contract is in the [API Reference](../api/reference.md#storage), and copyable requests are in [Storage operations](../api/examples.md#6-storage-operations).

@@ -2,6 +2,7 @@ package controllermanager
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -79,8 +80,12 @@ type Config struct {
 	// Server Address
 	ServerAddress string
 
-	// DBConfigPath is the file path to the database configuration (e.g., YAML or JSON).
-	DBConfigPath string
+	// NodeAllocationDBConfigPath selects a dedicated reader for the Gateway scheduling view.
+	NodeAllocationDBConfigPath string
+	DomainDBConfigPath         string
+	GlobalDomainCIDR           string
+	DBConfigPath               string
+	StorageManaged             bool
 
 	LeaderElection configs.LeaderElectionConfig
 
@@ -103,6 +108,14 @@ type Config struct {
 	// NodeHeartbeatGracePeriod keeps a recently expired node connected to avoid flapping.
 	NodeHeartbeatGracePeriod time.Duration
 
+	// ManagementUnreachableGracePeriod is how long the management API may stay
+	// unreachable before the liveness probe fails. The process resolves the
+	// management endpoint once at startup, so it cannot recover from an
+	// endpoint that moved; restarting is the only way to pick up the current
+	// kubeconfig. Zero disables the check and keeps liveness a pure
+	// process-liveness signal.
+	ManagementUnreachableGracePeriod time.Duration
+
 	// EnableSecretBackend 启用 Secret Backend（测试/CI 模式）。
 	// 未配置 PostgreSQL 时，用 K8s Secret 存归档快照。
 	EnableSecretBackend bool
@@ -116,10 +129,17 @@ type Config struct {
 
 // DefaultConfig returns the default config.
 func DefaultConfig() Config {
+	global := os.Getenv("RLARK_GLOBAL_DOMAIN_CIDR")
+	if global == "" {
+		global = "10.240.0.0/24"
+	}
 	return Config{
-		KubeClientConfig: configs.DefaultKubernetesClientConfig(),
-		ServerAddress:    "https://rlark-server.rlark-system.svc:8443",
-		DBConfigPath:     "",
+		GlobalDomainCIDR:           global,
+		KubeClientConfig:           configs.DefaultKubernetesClientConfig(),
+		ServerAddress:              "https://rlark-server.rlark-system.svc:8443",
+		DomainDBConfigPath:         os.Getenv("RLARK_TENANT_DOMAIN_DB_CONFIG"),
+		DBConfigPath:               "",
+		NodeAllocationDBConfigPath: os.Getenv("RLARK_NODE_ALLOCATION_DB_CONFIG"),
 
 		LeaderElection: func() configs.LeaderElectionConfig {
 			config := configs.DefaultLeaderElectionConfig()
@@ -136,8 +156,12 @@ func DefaultConfig() Config {
 		ArchiveTTL:               0, // 零值 = 使用 archive.DefaultArchiveTTL
 		NodeHeartbeatTimeout:     45 * time.Second,
 		NodeHeartbeatGracePeriod: 15 * time.Second,
-		EnableSecretBackend:      false,
-		TaskFreshness:            task.DefaultResyncOptions(),
+		// Five minutes is long enough to ride out a management API rollout or
+		// a leader election hiccup, and short enough that a moved endpoint is
+		// repaired well inside a single reconcile backoff cycle.
+		ManagementUnreachableGracePeriod: 5 * time.Minute,
+		EnableSecretBackend:              false,
+		TaskFreshness:                    task.DefaultResyncOptions(),
 	}
 }
 
@@ -152,6 +176,9 @@ func (c Config) Validate() error {
 	if c.NodeHeartbeatGracePeriod < 0 {
 		return fmt.Errorf("node heartbeat grace period must not be negative")
 	}
+	if c.ManagementUnreachableGracePeriod < 0 {
+		return fmt.Errorf("management unreachable grace period must not be negative")
+	}
 	return nil
 }
 
@@ -159,7 +186,11 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	c.KubeClientConfig.SetupFlags(fs)
 
 	fs.StringVar(&c.ServerAddress, "server-address", c.ServerAddress, "The address for the RLark server to listen on (e.g., https://:8443)")
+	fs.StringVar(&c.NodeAllocationDBConfigPath, "node-allocation-db-config", c.NodeAllocationDBConfigPath, "Read-only PostgreSQL configuration for the Gateway node scheduling projection")
+	fs.StringVar(&c.DomainDBConfigPath, "tenant-domain-db-config", c.DomainDBConfigPath, "Tenant database configuration for reconciling default domains")
+	fs.StringVar(&c.GlobalDomainCIDR, "global-domain-cidr", c.GlobalDomainCIDR, "Reserved platform domain prefix when domain provisioning is enabled")
 	fs.StringVar(&c.DBConfigPath, "db-config", c.DBConfigPath, "Path to database configuration file")
+	fs.BoolVar(&c.StorageManaged, "storage-managed", c.StorageManaged, "Require initialized PostgreSQL; never execute database migrations")
 	c.LeaderElection.SetupFlags(fs, "")
 	fs.StringVar(&c.MetricsBindAddress, "metrics-bind-address", c.MetricsBindAddress, "The address the metric endpoint binds to.")
 	fs.StringVar(&c.ProbeBindAddress, "health-probe-bind-address", c.ProbeBindAddress, "The address the probe endpoint binds to.")
@@ -169,6 +200,7 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&c.ArchiveTTL, "archive-ttl", c.ArchiveTTL, "Time to keep terminal resources in kcp before archiving (e.g. 5m, 1h). Zero = use default (5m).")
 	fs.DurationVar(&c.NodeHeartbeatTimeout, "node-heartbeat-timeout", c.NodeHeartbeatTimeout, "Maximum age of a node heartbeat Lease renewal before it is considered expired.")
 	fs.DurationVar(&c.NodeHeartbeatGracePeriod, "node-heartbeat-grace-period", c.NodeHeartbeatGracePeriod, "Additional time to keep a recently expired node heartbeat connected to avoid flapping.")
+	fs.DurationVar(&c.ManagementUnreachableGracePeriod, "management-unreachable-grace-period", c.ManagementUnreachableGracePeriod, "How long the management API may stay unreachable before the liveness probe fails and the kubelet restarts the container. A restarted container still reads the same kubeconfig, so endpoint or CA changes require updating the configuration and recreating the Pod. Zero disables the check.")
 	fs.BoolVar(&c.EnableSecretBackend, "enable-secret-backend", c.EnableSecretBackend, "Use Kubernetes Secret as persistence backend (test/CI mode, only when PostgreSQL is not configured).")
 	fs.DurationVar(&c.TaskFreshness.Period, "task-freshness-resync-interval", c.TaskFreshness.Period, "Interval between fallback scans that re-enqueue Pending Tasks so a lost Node watch event cannot keep aggregated pullProgress/events stale (jittered 0.8x-1.2x). Zero disables the scan.")
 	fs.Int64Var(&c.TaskFreshness.PageSize, "task-freshness-resync-page-size", c.TaskFreshness.PageSize, "Maximum number of Tasks listed per page during a Task freshness resync scan.")

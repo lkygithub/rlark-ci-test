@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -17,10 +18,18 @@ import (
 	"github.com/rlinf/rlark/apps/rlark/pkg/controllermanager/controller"
 	"github.com/rlinf/rlark/apps/rlark/pkg/log"
 	sharedreconcile "github.com/rlinf/rlark/apps/rlark/pkg/reconcile"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 	"github.com/rlinf/rlark/apps/rlark/pkg/utils"
 )
 
-const jobLabel = "rlinf.io/job"
+const (
+	jobLabel = "rlinf.io/job"
+	// jobUIDLabel carries the Job UID. The name label only holds a digest, so a
+	// reader outside the control plane needs an exact, reversible identity to
+	// select a Job's Tasks by; the UID is one the API server already guarantees
+	// is unique and that no reader has to derive.
+	jobUIDLabel = "rlinf.io/job-uid"
+)
 
 // taskJobField indexes Tasks by the Job they carry evidence for: the canonical
 // jobLabel and, for Tasks that predate it, the controller OwnerReference. Both
@@ -127,7 +136,19 @@ func (r *Reconciler) dispatchTasks(
 	job *rlarkv1alpha1.Job,
 	logger logr.Logger,
 ) (bool, error) {
-	return r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job))
+	if r.NodeAllocations == nil {
+		return r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job), nil)
+	}
+	var changed bool
+	err := r.NodeAllocations.WithNodeAllocations(ctx, tenant.IDOf(job), func(grants NodeGrants) error {
+		if grants == nil {
+			return fmt.Errorf("node allocation reader returned no snapshot")
+		}
+		var dispatchErr error
+		changed, dispatchErr = r.dispatchTasksWithTemplates(ctx, job, logger, legacyTaskNames(job), grants)
+		return dispatchErr
+	})
+	return changed, err
 }
 
 // legacyTaskNames are the Task names this Job could have created before the
@@ -146,9 +167,9 @@ func (r *Reconciler) dispatchTasksWithTemplates(
 	ctx context.Context,
 	job *rlarkv1alpha1.Job,
 	logger logr.Logger,
-	legacyNames []string,
+	legacyNames []string, grants NodeGrants,
 ) (bool, error) {
-	namespaces, err := r.resolveTaskNamespaces(ctx, job.Spec.Tasks)
+	namespaces, err := r.resolveJobTaskNamespaces(ctx, job, grants)
 	if err != nil {
 		// Draining cordons the target Cluster or Node, so placement resolution
 		// can fail. Honour drain-owned Task stops before surfacing that error;
@@ -174,7 +195,7 @@ func (r *Reconciler) dispatchTasksWithTemplates(
 	for i, t := range job.Spec.Tasks {
 		ts := statusMap[t.Name]
 
-		task, err := r.reconcileTaskInNamespace(ctx, job, t, namespaces[i], logger)
+		task, err := r.reconcileTaskInNamespace(ctx, job, t, namespaces[i], logger, grants)
 		if err != nil {
 			return false, err
 		}
@@ -192,11 +213,18 @@ func (r *Reconciler) reconcileTask(
 	t rlarkv1alpha1.JobTaskTemplate,
 	logger logr.Logger,
 ) (*rlarkv1alpha1.Task, error) {
-	taskNamespace, err := r.resolveTaskNamespace(ctx, &t)
+	owned, err := r.findOwnedTasksByTemplate(ctx, job)
 	if err != nil {
 		return nil, err
 	}
-	return r.reconcileTaskInNamespace(ctx, job, t, taskNamespace, logger)
+	if current := owned[t.Name]; current != nil {
+		return r.reconcileTaskInNamespace(ctx, job, t, current.Namespace, logger, nil)
+	}
+	nodes, err := r.taskCandidates(ctx, &t, tenant.IDOf(job), nil)
+	if err != nil {
+		return nil, err
+	}
+	return r.reconcileTaskInNamespace(ctx, job, t, nodes[0].Namespace, logger, nil)
 }
 
 func (r *Reconciler) reconcileTaskInNamespace(
@@ -204,7 +232,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 	job *rlarkv1alpha1.Job,
 	t rlarkv1alpha1.JobTaskTemplate,
 	taskNamespace string,
-	logger logr.Logger,
+	logger logr.Logger, grants NodeGrants,
 ) (*rlarkv1alpha1.Task, error) {
 	taskName := utils.ChildName(job.Name, t.Name)
 	var task rlarkv1alpha1.Task
@@ -224,6 +252,23 @@ func (r *Reconciler) reconcileTaskInNamespace(
 		}
 		stoppedByDrain := taskStoppedByDrain(&task)
 		resuming := task.Spec.Suspended && !job.Spec.Suspended && !stoppedByDrain
+		if !resuming && task.Status.Phase != rlarkv1alpha1.TaskPhasePending && task.Status.Phase != "" {
+			// Descriptor edits and health events never rewrite a running Task's
+			// resolved placement. Restart/resume is the explicit re-selection boundary.
+			t.TaskSpec = *t.TaskSpec.DeepCopy()
+			t.Placement = *task.Spec.Placement.DeepCopy()
+			if t.Workload.Template != nil && task.Spec.Workload.Template != nil {
+				t.Workload.Template.Spec.NodeSelector = task.Spec.Workload.Template.Spec.DeepCopy().NodeSelector
+				t.Workload.Template.Spec.Affinity = task.Spec.Workload.Template.Spec.DeepCopy().Affinity
+				t.Workload.Template.Spec.NodeName = task.Spec.Workload.Template.Spec.NodeName
+			}
+		} else if (!taskTerminal(&task) || resuming) && !stoppedByDrain {
+			var err error
+			t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace, grants)
+			if err != nil {
+				return nil, err
+			}
+		}
 		desired, err := desiredTask(job, t, taskName, taskNamespace, stoppedByDrain)
 		if err != nil {
 			return nil, err
@@ -243,7 +288,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 			if err := r.Patch(ctx, &task, client.MergeFrom(before)); err != nil {
 				return nil, fmt.Errorf("patch Task %s/%s: %w", taskNamespace, taskName, err)
 			}
-			logger.Info("Updated Task for job", "task", taskName, "namespace", taskNamespace)
+			logger.Info("Updated Task for job", "taskName", taskName, "taskNamespace", taskNamespace)
 		}
 		return &task, nil
 	}
@@ -251,6 +296,10 @@ func (r *Reconciler) reconcileTaskInNamespace(
 		return nil, fmt.Errorf("get Task %s/%s: %w", taskNamespace, taskName, err)
 	}
 
+	t, err = r.compileTaskPlacement(ctx, job, t, taskNamespace, grants)
+	if err != nil {
+		return nil, err
+	}
 	newTask, err := desiredTask(job, t, taskName, taskNamespace, false)
 	if err != nil {
 		return nil, err
@@ -271,7 +320,7 @@ func (r *Reconciler) reconcileTaskInNamespace(
 		return &task, nil
 	}
 
-	logger.Info("Created Task for job", "task", taskName, "namespace", taskNamespace)
+	logger.Info("Created Task for job", "taskName", taskName, "taskNamespace", taskNamespace)
 	newTask.Status.Phase = rlarkv1alpha1.TaskPhasePending
 	return newTask, nil
 }
@@ -294,44 +343,70 @@ func (r *Reconciler) ensureTaskOwnership(ctx context.Context, job *rlarkv1alpha1
 	if err != nil {
 		return fmt.Errorf("task %s/%s ownership conflict: %w", task.Namespace, task.Name, err)
 	}
-	if !decision.Legacy() {
+	before := task.DeepCopy()
+	// Ownership is proven, but that says nothing about the discovery metadata:
+	// a Task written by an earlier control plane can carry a complete owner
+	// reference and the canonical annotations while still holding the parent
+	// name verbatim in its label and missing both the Job UID label and the
+	// parent-name annotation. Converge those keys independently of the
+	// ownership decision, so an upgraded Task becomes selectable by the Job UID
+	// and readable by name instead of staying invisible to every reader.
+	changed := utils.ApplyOwnedMetadata(task, map[string]string{
+		jobLabel:    utils.ParentLabelValue(job.Name),
+		jobUIDLabel: string(job.UID),
+	}, map[string]string{
+		utils.ParentUIDAnnotation:            string(job.UID),
+		utils.ChildTemplateAnnotation:        template,
+		utils.ParentNameAnnotation(jobLabel): job.Name,
+	})
+	// A Task proven by its legacy label alone has no controller reference yet.
+	// Writing it unconditionally would resubmit an identical reference on every
+	// reconcile, so adopt only the Tasks this Job does not already control.
+	if !jobParentRef(job).Controls(task) {
+		if err := ctrl.SetControllerReference(job, task, r.Scheme); err != nil {
+			return fmt.Errorf("adopt Task %s/%s: %w", task.Namespace, task.Name, err)
+		}
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	before := task.DeepCopy()
-	// Backfill the Job label as well, so the adopted Task is discoverable
-	// through taskJobField by name and not only by owner reference UID.
-	if task.Labels == nil {
-		task.Labels = map[string]string{}
-	}
-	task.Labels[jobLabel] = job.Name
-	task.Annotations = utils.MergeAnnotations(task.Annotations, map[string]string{
-		utils.ParentUIDAnnotation: string(job.UID), utils.ChildTemplateAnnotation: template,
-	})
-	if err := ctrl.SetControllerReference(job, task, r.Scheme); err != nil {
-		return fmt.Errorf("adopt Task %s/%s: %w", task.Namespace, task.Name, err)
-	}
 	if err := r.Patch(ctx, task, client.MergeFrom(before)); err != nil {
-		return fmt.Errorf("adopt Task %s/%s: %w", task.Namespace, task.Name, err)
+		return fmt.Errorf("converge ownership metadata on Task %s/%s: %w", task.Namespace, task.Name, err)
 	}
+	log.FromContext(ctx).V(1).Info("Converged Task ownership metadata",
+		"task", task.Name, "namespace", task.Namespace, "ownership", decision.Ownership, "reason", decision.Reason)
 	return nil
 }
 
 func (r *Reconciler) pruneTasks(ctx context.Context, job *rlarkv1alpha1.Job) (bool, error) {
-	namespaces, err := r.resolveTaskNamespaces(ctx, job.Spec.Tasks)
+	namespaces, err := r.resolveJobTaskNamespaces(ctx, job, nil)
 	if err != nil {
 		return false, err
 	}
 	return r.pruneTasksInNamespaces(ctx, job, namespaces, legacyTaskNames(job))
 }
 
-func (r *Reconciler) resolveTaskNamespaces(ctx context.Context, templates []rlarkv1alpha1.JobTaskTemplate) ([]string, error) {
-	namespaces := make([]string, len(templates))
-	for i := range templates {
-		namespace, err := r.resolveTaskNamespace(ctx, &templates[i])
+func (r *Reconciler) resolveJobTaskNamespaces(ctx context.Context, job *rlarkv1alpha1.Job, grants NodeGrants) ([]string, error) {
+	owned, err := r.findOwnedTasksByTemplate(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+	namespaces := make([]string, len(job.Spec.Tasks))
+	for i := range job.Spec.Tasks {
+		t := &job.Spec.Tasks[i]
+		if task := owned[t.Name]; task != nil && !task.DeletionTimestamp.IsZero() {
+			return nil, controller.ErrRequeueAfterChildCleanup
+		}
+		if task := owned[t.Name]; task != nil && task.Annotations[RestartedAtAnnotation] == job.Annotations[RestartedAtAnnotation] && (taskStoppedByDrain(task) || (!task.Spec.Suspended && task.Status.Phase != "" && task.Status.Phase != rlarkv1alpha1.TaskPhasePending)) {
+			namespaces[i] = task.Namespace
+			continue
+		}
+		nodes, err := r.taskCandidates(ctx, t, tenant.IDOf(job), grants)
 		if err != nil {
 			return nil, err
 		}
-		namespaces[i] = namespace
+		namespaces[i] = nodes[0].Namespace
 	}
 	return namespaces, nil
 }
@@ -460,7 +535,7 @@ func (r *Reconciler) reconcileWithStateMachine(
 	ctx context.Context,
 	job *rlarkv1alpha1.Job,
 ) (bool, error) {
-	logger := log.FromContext(ctx).WithValues("job", job.Name)
+	logger := log.FromContext(ctx)
 
 	if job.Spec.Suspended {
 		return r.reconcileStoppedJob(ctx, job)
@@ -508,12 +583,16 @@ func (r *Reconciler) reconcileWithStateMachine(
 		changed = true
 	}
 
-	event := r.evaluateJobEvent(job)
-	if event != "" && f.Can(event) {
+	// Re-entering Pending resets the run timestamps. The same Task snapshot
+	// can already establish the next phase, even if no further watch event arrives.
+	for event := r.evaluateJobEvent(job); event != "" && f.Can(event); event = r.evaluateJobEvent(job) {
 		if err := f.Event(ctx, event, job); err != nil {
 			return false, err
 		}
 		changed = true
+		if event != EventTasksPending {
+			break
+		}
 	}
 
 	if markJobProgress(job) {
@@ -799,7 +878,7 @@ func (r *Reconciler) evaluateJobEvent(job *rlarkv1alpha1.Job) string {
 		return EventJobStopped
 	}
 
-	if allTasksInPhase(phases, string(rlarkv1alpha1.TaskPhaseRunning)) {
+	if allTasksInPhase(phases, string(rlarkv1alpha1.TaskPhaseRunning), string(rlarkv1alpha1.TaskPhaseSucceeded)) {
 		return EventTasksRunning
 	}
 
@@ -810,12 +889,12 @@ func (r *Reconciler) evaluateJobEvent(job *rlarkv1alpha1.Job) string {
 	return ""
 }
 
-func allTasksInPhase(phases []string, phase string) bool {
+func allTasksInPhase(phases []string, allowed ...string) bool {
 	if len(phases) == 0 {
 		return false
 	}
 	for _, current := range phases {
-		if current != phase {
+		if !slices.Contains(allowed, current) {
 			return false
 		}
 	}

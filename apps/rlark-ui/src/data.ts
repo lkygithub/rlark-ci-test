@@ -1,5 +1,5 @@
 import type { NodeEventEntry } from "./types";
-import type { CRDVolume, CRDWorkflow } from "./crdModels";
+import type { CRDVolume } from "./crdModels";
 
 /**
  * Mount kinds the create/clone form can express.
@@ -114,13 +114,24 @@ export interface JobTag {
   value: string;
 }
 
+// 资源放置的调度方式：model 表示按资源型号自动选择节点，manual 表示用户指定节点。
+export type PlacementMode = "model" | "manual";
+
 export interface Job {
   id: string;
   name: string;
+  /**
+   * Job object UID. Child resources carry it in a label, so it is the only
+   * selector value that works for every Job name: the name label holds a
+   * digest and cannot be rebuilt in the browser.
+   */
+  uid: string;
+  resourceVersion?: string;
   displayName: string;
   type: JobType;
   phase: Phase;
   owner: string;
+  creatorID?: string;
   cluster: string;
   target: string;
   workers: number;
@@ -145,11 +156,16 @@ export interface Job {
   headerRole: string;
   headerWorker: string;
   sshAddress: string;
+  tenantID?: string;
   stopped?: boolean;
   domain?: string;
   tensorBoardDir?: string;
   sshPublicKey?: string;
   tags?: JobTag[];
+  // 每个角色在创建时选择的调度方式。两种方式最终都写出 hostname nodeSelector，
+  // 所以调度方式本身必须单独持久化，否则复制或编辑任务时无法还原用户的选择。
+  placementModes?: Record<string, PlacementMode>;
+  runtimeMode?: string;
   resources: Array<{
     role: string;
     cluster: string;
@@ -159,6 +175,7 @@ export interface Job {
     memory: string;
     gpu: string;
     devices: Array<{ name: string; quantity: string }>;
+    placementDevice?: string;
     image: string;
     prepareScript: string;
     env: Array<{ key: string; value: string }>;
@@ -194,7 +211,7 @@ export interface PodInfo {
   node: string;
   ip: string;
   message: string;
-  env?: Array<{ name: string; value: string }>;
+  instanceIndex?: string;
 }
 
 export interface Domain {
@@ -482,8 +499,6 @@ export const nodes: NodeItem[] = [
 ];
 
 export const jobs: Job[] = [];
-
-export const workflowCRDs: CRDWorkflow[] = [];
 
 export const workers: Worker[] = [];
 

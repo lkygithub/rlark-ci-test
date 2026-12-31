@@ -1,4 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { logger } from "../logger";
+
+import {
+  deviceRequestError,
+  deviceResourceOptions,
+  applyDevicePlacement,
+  placementDevice,
+} from "../utils/taskDevices";
 
 type ImageUsage = {
   image: string;
@@ -64,20 +72,21 @@ function formatImageUsage(usedAt: string, useCount: number, zh: boolean) {
     ? `${relative}使用 · ${useCount} 次`
     : `${relative} · used ${useCount} times`;
 }
-import { Check, ChevronDown, Plus, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Info, Plus, Trash2, X } from "lucide-react";
 import {
   storageClasses as mockStorageClasses,
   type Cluster,
   clusters,
   type Job,
   type JobType,
+  type PlacementMode,
 } from "../data";
 import type { Copy } from "../i18n";
 import type { RoleResource } from "../types";
 import type { JobTag } from "../data";
 import {
   ROLE_TEMPLATES,
-  automaticNetworkDomain,
+  applyDefaultClusters,
   clusterNodeNamespaces,
   generateJobCRD,
   generateJobResourceName,
@@ -86,8 +95,10 @@ import {
   isValidJobDisplayName,
   isValidRoleName,
   JOB_DISPLAY_NAME_MAX_LENGTH,
+  matchNodeSelector,
   ROLE_NAME_MAX_LENGTH,
   parseNodeSelectorStr,
+  recoverSourceClusters,
   schedulableNodeNamespaces,
   selectorToStr,
 } from "../utils/job";
@@ -106,11 +117,42 @@ import {
   type ReclaimableResources,
 } from "../utils/resourceAvailability";
 import {
-  groupSSHUserKeys,
+  initialJobSSHKeys,
   partitionSelectableSSHPublicKeys,
+  keyMaterial,
   splitSSHPublicKeys,
   type SSHUserKey,
 } from "../utils/sshKeys";
+
+// 一个集群选择值可能是 id、name 或 Agent 命名空间，三者都指向同一个集群。
+function clusterMatchesValue(cluster: Cluster, value: string): boolean {
+  return (
+    cluster.id === value ||
+    cluster.name === value ||
+    cluster.agentNamespace === value
+  );
+}
+
+// 新建任务的角色使用默认集群，需要跟随集群列表归一；复制/编辑任务的集群是
+// 用户此前的显式选择，只能在确认失效时原样保留并提示，否则界面看起来像数据
+// 被静默改写。返回 null 表示无需改动。
+function resolveRoleCluster(
+  roleKey: string,
+  resource: RoleResource,
+  clusters: Cluster[],
+  sourceRoleIds: Set<string>,
+): RoleResource | null {
+  const match = clusters.find((cluster) =>
+    clusterMatchesValue(cluster, resource.cluster),
+  );
+  if (match) {
+    return match.id === resource.cluster
+      ? null
+      : { ...resource, cluster: match.id };
+  }
+  if (sourceRoleIds.has(roleKey)) return null;
+  return { ...resource, cluster: clusters[0].id };
+}
 
 function ClusterSelect({
   clusters,
@@ -125,8 +167,8 @@ function ClusterSelect({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const selected = clusters.find(
-    (cluster) => cluster.id === value || cluster.name === value,
+  const selected = clusters.find((cluster) =>
+    clusterMatchesValue(cluster, value),
   );
 
   useEffect(() => {
@@ -202,7 +244,7 @@ function ClusterSelect({
       {open && (
         <div className="worker-cluster-options" role="listbox">
           {clusters.map((cluster) => {
-            const active = cluster.id === value || cluster.name === value;
+            const active = clusterMatchesValue(cluster, value);
             return (
               <button
                 type="button"
@@ -252,6 +294,14 @@ export function CreateJobModal({
   const [type, setType] = useState<JobType>(sourceJob?.type ?? "RL");
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
+  const [editTarget, setEditTarget] = useState<JobEditTarget | null>(
+    editJob ?? null,
+  );
+  const [editRecovery, setEditRecovery] = useState<{
+    refreshing?: boolean;
+    candidate?: JobEditTarget;
+    message?: string;
+  } | null>(null);
   const [error, setError] = useState("");
   const [errorNonce, setErrorNonce] = useState(0);
   const errorBannerRef = useRef<HTMLDivElement>(null);
@@ -298,6 +348,9 @@ export function CreateJobModal({
   const jobNameInvalid =
     jobName.trim().length > 0 && !isValidJobDisplayName(jobName.trim());
 
+  const [runtimeMode, setRuntimeMode] = useState<"persistent" | "ephemeral">(
+    sourceJob?.runtimeMode === "ephemeral" ? "ephemeral" : "persistent",
+  );
   const [runScript, setRunScript] = useState(
     sourceJob?.command ??
       "python train.py --config /mnt/config/train.yaml --dataset /mnt/dataset --output /mnt/checkpoints",
@@ -305,19 +358,26 @@ export function CreateJobModal({
   const [tensorBoardDir, setTensorBoardDir] = useState(
     sourceJob?.tensorBoardDir ?? "",
   );
+  // Never seed a new draft or its YAML from an unverified snapshot.
   const [sshPublicKeys, setSSHPublicKeys] = useState(() =>
-    splitSSHPublicKeys(sourceJob?.sshPublicKey),
+    splitSSHPublicKeys(editJob?.sshPublicKey),
   );
-  const sshPublicKey = sshPublicKeys.join("\n");
   const [tags, setTags] = useState<JobTag[]>(sourceJob?.tags ?? []);
   const [allJobTags, setAllJobTags] = useState<
     Array<{ key: string; values: string[] }>
   >([]);
   const [sshKeys, setSShKeys] = useState<SSHUserKey[]>([]);
-  const selectableSSHKeys = groupSSHUserKeys(sshKeys);
+  const [sshEnabled, setSSHEnabled] = useState(() =>
+    Boolean(editJob?.sshPublicKey?.trim()),
+  );
+  const initializedSSH = useRef(false);
   const [sshKeysLoaded, setSShKeysLoaded] = useState(false);
-  const [droppedSSHKeyCount, setDroppedSSHKeyCount] = useState(0);
-  const [domains, setDomains] = useState<{ name: string; cidr: string }[]>([]);
+  const [keyTenantID, setKeyTenantID] = useState("");
+  const [sshDirectoryError, setSSHDirectoryError] = useState("");
+  const [sshDirectoryRetry, setSSHDirectoryRetry] = useState(0);
+  const sshPublicKey = isEdit || sshKeysLoaded ? sshPublicKeys.join("\n") : "";
+  const cloneKeys = cloneJob ? (cloneJob.sshPublicKey ?? "") : undefined;
+  const sourceTenant = sourceJob?.tenantID;
   const [reclaimableResources, setReclaimableResources] =
     useState<ReclaimableResources>({});
   const { nodes: allNodes, loading: nodesLoading } = useNodeLabels();
@@ -346,8 +406,15 @@ export function CreateJobModal({
   const [recentImages, setRecentImages] = useState<ImageUsage[]>([]);
   const [imagePickerRole, setImagePickerRole] = useState<string | null>(null);
   const lastFetchedStorageClusterRef = useRef<string>("");
-  const inferenceDoneRef = useRef(false);
-
+  // 复制/编辑任务时，角色上记录的集群是用户此前的显式选择。它可能已停止调度，
+  // 但只有在确认失效后才允许提示重新选择，不能静默换成列表首项。
+  const sourceRoleIdsRef = useRef(
+    new Set((sourceJob?.resources ?? []).map((res) => res.role)),
+  );
+  // 新任务不需要从源任务恢复集群，直接进入可补默认值的状态。
+  const [recoveryDone, setRecoveryDone] = useState(
+    () => sourceRoleIdsRef.current.size === 0,
+  );
   const fetchRecentImages = () => {
     imagesApi
       .list<ImageUsage>()
@@ -362,57 +429,73 @@ export function CreateJobModal({
       .catch(() => {});
   }, []);
 
+  const editUid = editTarget?.uid;
   useEffect(() => {
-    domainsApi
-      .list()
-      .then((items) =>
-        setDomains(
-          items.map((d) => ({
-            name: d.metadata?.name ?? "",
-            cidr: d.spec?.cidr ?? "",
-          })),
-        ),
-      )
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!editJob || !restartAfterSave) return;
+    if (!editUid || !restartAfterSave) return;
+    let current = true;
+    setReclaimableResources({});
     tasksApi
-      .list({ labelSelector: `rlinf.io/job=${editJob.name}` })
-      .then((items) =>
-        setReclaimableResources(reclaimableResourcesForTasks(items)),
-      )
-      .catch(() => setReclaimableResources({}));
-  }, [editJob, restartAfterSave]);
-
-  useEffect(() => {
-    sshKeysApi
-      .list()
-      .then((data) => {
-        setSShKeys(data);
-        setSShKeysLoaded(true);
+      // Tasks carry their Job name only as a digest label, so select by the
+      // Job UID label.
+      .list({ labelSelector: `rlinf.io/job-uid=${editUid}` })
+      .then((items) => {
+        if (current)
+          setReclaimableResources(reclaimableResourcesForTasks(items));
       })
-      .catch(() => setSShKeysLoaded(true));
-  }, []);
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [editUid, restartAfterSave]);
 
-  // A cloned or edited Job may still carry public keys whose owner record was
-  // deleted from SSH key management. Those keys have no option in the selection
-  // list, so the user can neither see nor deselect them. Drop them from the
-  // draft once the registry is known and tell the user what was removed.
   useEffect(() => {
-    if (!sshKeysLoaded) return;
-    const { known, orphaned } = partitionSelectableSSHPublicKeys(
-      sshPublicKeys,
-      sshKeys,
-    );
-    if (orphaned.length === 0) return;
-    setDroppedSSHKeyCount((current) => current + orphaned.length);
-    setSSHPublicKeys(known);
-    // sshPublicKeys is intentionally omitted: pruning reacts to the registry,
-    // not to the user's own selection changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sshKeysLoaded, sshKeys]);
+    let pending: AbortController | undefined;
+    const refresh = () => {
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      setSShKeysLoaded(false);
+      setSShKeys([]);
+      sshKeysApi
+        .directory(controller.signal, sourceTenant)
+        .then(({ tenantID, keys }) => {
+          if (controller.signal.aborted) return;
+          setKeyTenantID(tenantID);
+          setSShKeys(keys);
+          if (!isEdit) {
+            if (!initializedSSH.current && cloneKeys !== undefined) {
+              const selected = initialJobSSHKeys(keys, cloneKeys);
+              setSSHPublicKeys(selected);
+              setSSHEnabled(selected.length > 0);
+            } else {
+              setSSHPublicKeys(
+                (current) =>
+                  partitionSelectableSSHPublicKeys(current, keys).known,
+              );
+            }
+          }
+          initializedSSH.current = true;
+          setSShKeysLoaded(true);
+          setSSHDirectoryError("");
+        })
+        .catch((err: unknown) => {
+          if (!controller.signal.aborted) setSSHDirectoryError(String(err));
+        });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      pending?.abort();
+      window.removeEventListener("focus", refresh);
+    };
+  }, [sourceTenant, cloneKeys, isEdit, sshDirectoryRetry]);
+
+  // A draft (including its injected key values and source Job) belongs to the
+  // tenant where it was opened. Close it when the console changes workspace.
+  useEffect(() => {
+    window.addEventListener("rlark:tenant-changed", onClose);
+    return () => window.removeEventListener("rlark:tenant-changed", onClose);
+  }, [onClose]);
 
   useEffect(() => {
     clustersApi
@@ -448,20 +531,25 @@ export function CreateJobModal({
         // 而不是沿用复制/编辑任务中已经失效的集群。
         setClustersLoaded(true);
         if (schedulable.length > 0) {
-          setRoleResources((prev) =>
-            Object.fromEntries(
-              Object.entries(prev).map(([role, rr]) => {
-                const current = rr.cluster;
-                const match = schedulable.find(
-                  (c) => c.id === current || c.name === current,
-                );
-                return [
-                  role,
-                  { ...rr, cluster: match ? match.id : schedulable[0].id },
-                ];
-              }),
-            ),
-          );
+          setRoleResources((prev) => {
+            let changed = false;
+            const next: Record<string, RoleResource> = {};
+            for (const [role, resource] of Object.entries(prev)) {
+              const resolved = resolveRoleCluster(
+                role,
+                resource,
+                schedulable,
+                sourceRoleIdsRef.current,
+              );
+              if (resolved) {
+                changed = true;
+                next[role] = resolved;
+              } else {
+                next[role] = resource;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
       })
       .catch(() => {});
@@ -493,7 +581,9 @@ export function CreateJobModal({
       }));
       setStorageClasses(storageClassList);
     } catch (e) {
-      console.warn("Failed to fetch storage classes:", e);
+      logger.warn("Failed to fetch storage classes", {
+        error: e instanceof Error ? e.message : String(e),
+      });
       setStorageClasses(
         mockStorageClasses.map(({ id, name, description, bucket }) => ({
           id,
@@ -520,6 +610,8 @@ export function CreateJobModal({
         memory: res.memory,
         gpu: res.gpu,
         devices: res.devices?.map((d) => ({ ...d })) ?? [],
+        placementDevice: res.placementDevice,
+        deviceSelectionEdited: true,
         image: res.image,
         prepareScript: res.prepareScript ?? "",
         envs: res.env.map((e) => ({ ...e })),
@@ -560,23 +652,43 @@ export function CreateJobModal({
     Record<string, RoleResource>
   >(sourceJob ? cloneRR : defaultRoleResources);
   const [placementModes, setPlacementModes] = useState<
-    Record<string, "model" | "manual">
-  >(() =>
-    sourceJob
-      ? Object.fromEntries(
-          sourceJob.resources
-            .filter(
-              (resource) =>
-                Object.keys(parseNodeSelectorStr(resource.nodeSelector))
-                  .length === 0,
-            )
-            .map((resource) => [resource.role, "model" as const]),
-        )
-      : {},
-  );
+    Record<string, PlacementMode>
+  >(() => {
+    if (!sourceJob) return {};
+    // 调度方式以任务上持久化的记录为准。早期创建的任务没有这条记录，只能回退到
+    // 「没有 nodeSelector 就当作自动选择」这一历史推断；两种方式写出的
+    // nodeSelector 完全相同，无法从中反推出用户当初选的是哪一种。
+    const modes: Record<string, PlacementMode> = {};
+    sourceJob.resources.forEach((resource) => {
+      const persisted = sourceJob.placementModes?.[resource.role];
+      if (persisted) {
+        modes[resource.role] = persisted;
+        return;
+      }
+      if (
+        Object.keys(parseNodeSelectorStr(resource.nodeSelector)).length === 0
+      ) {
+        modes[resource.role] = "model";
+      }
+    });
+    return modes;
+  });
   const [activeRoleTab, setActiveRoleTab] = useState<string>(
     roles[0]?.id ?? "",
   );
+  // 原集群已不可调度的角色，仅用于提示，不改变其已保存的选择。只有恢复结束后
+  // 才判定：恢复前角色上的 cluster 是空的，此时既不算「显式选择」也不算失效。
+  const unavailableRoles = useMemo(() => {
+    if (!recoveryDone || !clustersLoaded) return [];
+    return Object.entries(roleResources)
+      .filter(
+        ([role, resource]) =>
+          sourceRoleIdsRef.current.has(role) &&
+          resource.cluster !== "" &&
+          !isSchedulableClusterValue(resource.cluster, availableClusters),
+      )
+      .map(([role]) => role);
+  }, [roleResources, recoveryDone, clustersLoaded, availableClusters]);
   const roleConfigTopRef = useRef<HTMLDivElement>(null);
 
   const selectRole = (role: string, scrollToTop = false) => {
@@ -608,78 +720,51 @@ export function CreateJobModal({
     ? selectedHeader
     : (roles.find((entry) => canBeHeader(entry.id))?.id ?? selectedHeader);
 
+  // 复制/编辑任务时，Job CRD 不携带集群标识，角色的 cluster 初始为空，需要先
+  // 按节点选择器恢复。恢复完成前不能补默认集群，否则默认值会被当成用户的显式
+  // 选择，反查随即失效。
   useEffect(() => {
-    if (availableClusters.length === 0) return;
-    setRoleResources((prev) => {
-      let changed = false;
-      const next = Object.fromEntries(
-        Object.entries(prev).map(([role, resource]) => {
-          const matchedCluster = availableClusters.find(
-            (cluster) =>
-              cluster.id === resource.cluster ||
-              cluster.name === resource.cluster,
-          );
-          const nextCluster = matchedCluster?.id ?? availableClusters[0].id;
-          if (nextCluster !== resource.cluster) changed = true;
-          return [role, { ...resource, cluster: nextCluster }];
-        }),
-      );
-      return changed ? next : prev;
-    });
-  }, [availableClusters]);
+    if (recoveryDone || !clustersLoaded || nodesLoading) return;
+
+    setRoleResources((prev) =>
+      recoverSourceClusters(
+        prev,
+        sourceRoleIdsRef.current,
+        placementNodes,
+        availableClusters,
+      ),
+    );
+    setRecoveryDone(true);
+  }, [
+    placementNodes,
+    availableClusters,
+    clustersLoaded,
+    nodesLoading,
+    recoveryDone,
+  ]);
 
   useEffect(() => {
-    if (
-      inferenceDoneRef.current ||
-      placementNodes.length === 0 ||
-      !clustersLoaded
-    )
-      return;
-    inferenceDoneRef.current = true;
-
-    setRoleResources((prev) => {
-      let changed = false;
-      const next = Object.fromEntries(
-        Object.entries(prev).map(([role, resource]) => {
-          const selectorMap = parseNodeSelectorStr(resource.nodeSelector);
-          if (Object.keys(selectorMap).length === 0) return [role, resource];
-
-          // 只从可调度集群的节点反查集群，避免复制/编辑的任务被残留节点
-          // 固定到已经停止调度或已删除的集群。
-          const matched = placementNodes.filter((n) => {
-            const labels = n.status?.observedNodeLabels ?? {};
-            return Object.entries(selectorMap).every(([k, v]) => {
-              const values = v.split(",");
-              return labels[k] !== undefined && values.includes(labels[k]);
-            });
-          });
-
-          const nsList = Array.from(
-            new Set(
-              matched
-                .map((n) => n.metadata.namespace)
-                .filter((v): v is string => !!v),
-            ),
-          );
-          if (nsList.length === 0) return [role, resource];
-
-          const inferred = nsList[0];
-          if (inferred !== resource.cluster) {
-            changed = true;
-            return [role, { ...resource, cluster: inferred }];
-          }
-          return [role, resource];
-        }),
-      );
-      return changed ? next : prev;
-    });
-  }, [placementNodes, clustersLoaded]);
+    if (!recoveryDone || availableClusters.length === 0) return;
+    // 只给还没选集群的角色补默认值。已选集群的角色即便当前不可调度也保持原值，
+    // 由界面提示用户重新选择，避免复制/编辑任务时静默改写用户的选择。
+    setRoleResources((prev) =>
+      applyDefaultClusters(prev, availableClusters[0].id),
+    );
+  }, [availableClusters, recoveryDone]);
 
   // 复制、编辑或编辑后重启的任务可能保留已经不可用（离线、停用调度、已下架）
   // 或不再属于所选集群的节点。这里直接从表单数据中移除这些节点，确保提交内容
   // 和 YAML 预览不会保留无法承载 Worker 的节点。
+  // 集群恢复完成前角色还没有集群，此时裁剪会把原任务在待恢复集群上的节点全部
+  // 删掉，因此必须等恢复结束。
   useEffect(() => {
-    if (!clustersLoaded || nodesLoading || allNodes.length === 0) return;
+    if (
+      !recoveryDone ||
+      !clustersLoaded ||
+      nodesLoading ||
+      allNodes.length === 0
+    )
+      return;
     setRoleResources((prev) => {
       let changed = false;
       const next: Record<string, RoleResource> = { ...prev };
@@ -734,6 +819,7 @@ export function CreateJobModal({
     nodesLoading,
     placementModes,
     placementNodes,
+    recoveryDone,
   ]);
 
   useEffect(() => {
@@ -838,7 +924,17 @@ export function CreateJobModal({
   const updateRR = (role: string, field: keyof RoleResource, v: any) => {
     setRoleResources((prev) => ({
       ...prev,
-      [role]: { ...prev[role], [field]: v },
+      [role]: {
+        ...prev[role],
+        ...(field === "devices"
+          ? {
+              placementDevice: "",
+              automaticDevice: undefined,
+              deviceSelectionEdited: true,
+            }
+          : {}),
+        [field]: v,
+      },
     }));
   };
   const updateRREnv = (
@@ -912,7 +1008,10 @@ export function CreateJobModal({
     () =>
       Object.fromEntries(
         Object.entries(roleResources)
-          .filter(([, rr]) => !!rr.advanced?.sharedMemorySize)
+          .filter(
+            ([, rr]) =>
+              !!rr.advanced?.sharedMemorySize || rr.devices.length > 0,
+          )
           .map(([roleId]) => [roleId, true]),
       ),
   );
@@ -965,7 +1064,40 @@ export function CreateJobModal({
     });
   };
 
-  const automaticDomain = automaticNetworkDomain(domains);
+  function renderSSHKeys(keys: SSHUserKey[]) {
+    if (!keys.length) return null;
+    return (
+      <div className="ssh-key-select-list">
+        {keys.map((key) => {
+          const selected = sshPublicKeys.some(
+            (value) => keyMaterial(value) === keyMaterial(key.public_key),
+          );
+          return (
+            <label
+              className={`ssh-key-select-option${selected ? " selected" : ""}`}
+              key={key.id}
+            >
+              <input
+                type="checkbox"
+                checked={selected}
+                onChange={() =>
+                  setSSHPublicKeys((current) =>
+                    selected
+                      ? current.filter(
+                          (value) =>
+                            keyMaterial(value) !== keyMaterial(key.public_key),
+                        )
+                      : [...current, key.public_key],
+                  )
+                }
+              />
+              <span title={key.public_key}>{key.name}</span>
+            </label>
+          );
+        })}
+      </div>
+    );
+  }
   const crd = generateJobCRD({
     name: jobResourceName,
     displayName: jobName.trim(),
@@ -978,11 +1110,19 @@ export function CreateJobModal({
         .filter((entry) => entry.name.trim())
         .map((entry) => [entry.name.trim(), roleResources[entry.id]]),
     ),
+    runtimeMode,
     runScript,
-    domain: automaticDomain,
+    domain: "",
     tensorBoardDir,
     sshPublicKey,
     tags,
+    // placementModes 按角色条目的 id 索引，而 CR 里的角色名是用户填写的名字，
+    // 新建任务时两者并不相同，这里和 roleResources 一样改按角色名索引。
+    placementModes: Object.fromEntries(
+      roles
+        .filter((entry) => entry.name.trim() && placementModes[entry.id])
+        .map((entry) => [entry.name.trim(), placementModes[entry.id]]),
+    ),
   });
   // 新建时 Job ID 由服务端在提交时生成，前端这个占位名不会出现在最终资源里。
   // 预览里展示它会让用户按一个不存在的名字去查任务，因此直接略去。
@@ -1000,6 +1140,19 @@ export function CreateJobModal({
     : ["Roles & Resources", "Worker Config", "Common Config", "YAML Preview"];
 
   const validateStep = (targetStep: number) => {
+    if (
+      targetStep === 3 &&
+      (sshEnabled || (cloneKeys && !initializedSSH.current)) &&
+      !sshKeysLoaded
+    ) {
+      return zh
+        ? "请先加载当前租户的 SSH 公钥目录，再提交已选公钥。"
+        : "Load this tenant’s SSH key directory before submitting selected keys.";
+    }
+    if (targetStep === 3 && sshEnabled && !sshPublicKeys.length)
+      return zh
+        ? "请选择至少一把公钥或关闭 SSH 访问。"
+        : "Select at least one key or turn off SSH access.";
     if (targetStep === 1) {
       const trimmedName = jobName.trim();
       if (!trimmedName) return zh ? "请输入任务名称。" : "Enter a job name.";
@@ -1062,8 +1215,8 @@ export function CreateJobModal({
           resource.replicas < 1
         )
           return zh
-            ? `${role} 当前没有匹配到可用节点，请调整集群或节点选择条件。`
-            : `${role} has no matched nodes. Adjust its cluster or node selector.`;
+            ? `${role} 的副本数必须大于 0。`
+            : `The replica count of ${role} must be greater than 0.`;
         const selector = parseNodeSelectorStr(resource.nodeSelector);
         const selectedNames = (selector["kubernetes.io/hostname"] ?? "")
           .split(",")
@@ -1090,33 +1243,49 @@ export function CreateJobModal({
             ? `${role} 选择的节点已不可调度或不属于所选集群，请重新选择节点。`
             : `${role} has selected nodes that are not schedulable in the selected cluster. Select the nodes again.`;
         const selectorKeys = Object.keys(selector);
+        const selectorMatches = (node: (typeof clusterNodes)[number]) =>
+          matchNodeSelector(node, selector);
         const matchedNodes =
           selectorKeys.length > 0 && clustersLoaded && !nodesLoading
-            ? clusterNodes.filter((node) =>
-                selectorKeys.every((key) => {
-                  const values = selector[key].split(",");
-                  const labels = node.status?.observedNodeLabels ?? {};
-                  const label = labels[key];
-                  return label !== undefined && values.includes(label);
-                }),
-              )
+            ? clusterNodes.filter((node) => selectorMatches(node) === "matched")
             : [];
         if (
           selectorKeys.length > 0 &&
           clustersLoaded &&
           !nodesLoading &&
           matchedNodes.length === 0
-        )
+        ) {
+          // 「节点没上报标签」与「标签值不符」是两种完全不同的故障：前者通常
+          // 意味着 Node CRD 未升级，让用户去改节点选择只会白费力气。
+          const unreported = clusterNodes.filter(
+            (node) => selectorMatches(node) === "unreported",
+          ).length;
+          if (unreported > 0)
+            return zh
+              ? `${role} 的节点选择无法判定：当前集群有 ${unreported} 个节点未上报 status.observedNodeLabels，通常是 Node CRD 未升级或数据面 Agent 尚未上报，请先升级 CRD 后重试。`
+              : `The node selection of ${role} cannot be evaluated: ${unreported} Nodes in the selected cluster have not reported status.observedNodeLabels, which usually means the Node CRD is outdated or the Agent has not reported yet. Upgrade the CRD and retry.`;
           return zh
             ? `${role} 的节点选择条件在当前集群没有匹配到可调度节点，请重新选择集群或节点。`
             : `${role}'s node selector matches no schedulable nodes in the selected cluster. Adjust its cluster or node selector.`;
+        }
+        const deviceError = deviceRequestError(
+          resource.devices,
+          placementDevice(resource),
+        );
+        if (deviceError)
+          return zh
+            ? `${role} 的设备资源名必须来自具身资源，不能重复，内部申请量须为正整数。`
+            : `${role}: use unique embodied device resources with positive integer requests.`;
+        const primaryDevice = resource.devices.find(
+          (device) => device.name === placementDevice(resource),
+        );
         const resourceRequest =
           resource.gpu && resource.gpu !== "0"
             ? { key: "nvidia.com/gpu", amount: Number(resource.gpu) }
-            : resource.devices[0]
+            : primaryDevice
               ? {
-                  key: resource.devices[0].name,
-                  amount: Number(resource.devices[0].quantity),
+                  key: primaryDevice.name,
+                  amount: Number(primaryDevice.quantity),
                 }
               : null;
         if (resourceRequest && selectedNodes.length > 0) {
@@ -1191,6 +1360,7 @@ export function CreateJobModal({
   const goToStep = (nextStep: number) => {
     if (nextStep <= step) {
       setError("");
+      if (nextStep === 3) setSSHDirectoryRetry((n) => n + 1);
       setStep(nextStep);
       return;
     }
@@ -1204,10 +1374,31 @@ export function CreateJobModal({
       }
     }
     setError("");
+    if (nextStep === 3) setSSHDirectoryRetry((n) => n + 1);
     setStep(nextStep);
   };
 
+  const refreshEditTarget = async () => {
+    if (!editTarget) return;
+    setEditRecovery({ refreshing: true });
+    try {
+      const candidate = await jobsApi.refreshEditTarget(editTarget);
+      setEditRecovery(
+        candidate
+          ? { candidate }
+          : {
+              message: zh
+                ? "仍读到原版本；如果任务刚恢复，请稍后再刷新。"
+                : "The same version was returned. If the Job was just restored, refresh again shortly.",
+            },
+      );
+    } catch (e) {
+      setEditRecovery({ message: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
   const handleSubmit = async () => {
+    if (editRecovery?.refreshing || editRecovery?.candidate) return;
     for (let currentStep = 1; currentStep <= 3; currentStep += 1) {
       const message = validateStep(currentStep);
       if (message) {
@@ -1220,7 +1411,7 @@ export function CreateJobModal({
     setSubmitting(true);
     setError("");
     try {
-      let requestBody =
+      const requestBody =
         isEdit && restartAfterSave
           ? {
               ...crd,
@@ -1234,28 +1425,15 @@ export function CreateJobModal({
               spec: { ...crd.spec, suspended: false },
             }
           : crd;
-      if (isEdit) {
-        const current = await jobsApi.get(editJob!.name);
-        requestBody = {
-          ...requestBody,
-          metadata: {
-            ...current.metadata,
-            ...requestBody.metadata,
-            name: editJob!.name,
-            labels: {
-              ...current.metadata?.labels,
-              ...requestBody.metadata?.labels,
-            },
-            annotations: {
-              ...current.metadata?.annotations,
-              ...requestBody.metadata?.annotations,
-            },
-          },
-        } as typeof requestBody;
-      }
-      const savedJob = isEdit
-        ? await jobsApi.replace(editJob!.name, requestBody)
-        : await jobsApi.create(requestBody);
+      // The directory and the write must keep the same scope even if the
+      // session default changes while a clone or edit is in flight.
+      const keyHeaders =
+        sshPublicKeys.length && keyTenantID
+          ? { "X-RLark-Tenant": keyTenantID }
+          : undefined;
+      const savedJob = editTarget
+        ? await jobsApi.replaceEdited(editTarget, requestBody, keyHeaders)
+        : await jobsApi.create(requestBody, keyHeaders);
       onSuccess(
         isEdit
           ? restartAfterSave
@@ -1273,11 +1451,17 @@ export function CreateJobModal({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setErrorNonce((n) => n + 1);
+      if (editTarget) setEditRecovery({});
+      else if (sshEnabled) {
+        setSSHDirectoryRetry((n) => n + 1);
+        setStep(3);
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
+  const candidate = editRecovery?.candidate;
   return (
     // 表单内容无法恢复，遮罩点击不关闭弹层；关闭入口为右上角按钮、取消按钮和 Esc。
     <div className="modal-backdrop">
@@ -1336,6 +1520,75 @@ export function CreateJobModal({
               role="alert"
             >
               {error}
+            </div>
+          )}
+          {editTarget && editRecovery && (
+            <div className="form-error-banner" aria-live="polite">
+              {candidate ? (
+                <>
+                  <p>
+                    {candidate.uid !== editTarget.uid
+                      ? zh
+                        ? "这是同名的不同实例。确认要将当前编辑应用到它吗？"
+                        : "This is a different Job with the same name. Apply your edits to this instance?"
+                      : zh
+                        ? "此任务已有新版本。继续使用当前草稿可能覆盖其他修改。"
+                        : "This Job has a newer version. Keeping your draft may overwrite other changes."}
+                  </p>
+                  <div>{candidate.name}</div>
+                  <div>
+                    {zh ? "原目标" : "Original"}: UID {editTarget.uid} · RV{" "}
+                    {editTarget.resourceVersion}
+                  </div>
+                  <div>
+                    {zh ? "新目标" : "New target"}: UID {candidate.uid} · RV{" "}
+                    {candidate.resourceVersion}
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      setEditTarget(candidate);
+                      setEditRecovery(null);
+                      setError("");
+                    }}
+                  >
+                    {zh
+                      ? "绑定此版本并保留编辑"
+                      : "Use this version and keep edits"}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setEditRecovery({})}
+                  >
+                    {zh ? "取消" : "Cancel"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p>
+                    {zh
+                      ? "草稿已保留。如果任务已从归档恢复，请刷新实例后重试。"
+                      : "Your edits are preserved. If the Job was restored, refresh its identity before retrying."}
+                  </p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={editRecovery.refreshing || submitting}
+                    onClick={refreshEditTarget}
+                  >
+                    {editRecovery.refreshing
+                      ? zh
+                        ? "刷新中…"
+                        : "Refreshing…"
+                      : zh
+                        ? "刷新实例"
+                        : "Refresh instance"}
+                  </button>
+                  {editRecovery.message && <p>{editRecovery.message}</p>}
+                </>
+              )}
             </div>
           )}
           {step === 1 && (
@@ -1478,6 +1731,11 @@ export function CreateJobModal({
                   if (!role) return null;
                   const rr = roleResources[role];
                   if (!rr) return null;
+                  const deviceOptions = deviceResourceOptions(
+                    placementNodes,
+                    rr.cluster,
+                    reclaimableResources,
+                  );
                   const roleName =
                     roles.find((entry) => entry.id === role)?.name ?? "";
                   const imageHasWhitespace = imageReferenceHasWhitespace(
@@ -1507,9 +1765,60 @@ export function CreateJobModal({
                         <header className="worker-config-section-head">
                           <span className="worker-config-section-index">1</span>
                           <div>
-                            <strong>
-                              {zh ? "部署位置与资源" : "Placement & resources"}
-                            </strong>
+                            <div className="worker-placement-title">
+                              <strong>
+                                {zh
+                                  ? "部署位置与资源"
+                                  : "Placement & resources"}
+                              </strong>
+                              {rr.automaticDevice && (
+                                <details
+                                  className="job-auto-device-hint"
+                                  key={rr.automaticDevice}
+                                  onBlur={(event) => {
+                                    if (
+                                      !event.currentTarget.contains(
+                                        event.relatedTarget,
+                                      )
+                                    ) {
+                                      event.currentTarget.removeAttribute(
+                                        "open",
+                                      );
+                                    }
+                                  }}
+                                  onKeyDown={(event) => {
+                                    if (
+                                      event.key === "Escape" &&
+                                      event.currentTarget.open
+                                    ) {
+                                      event.stopPropagation();
+                                      event.preventDefault();
+                                      event.currentTarget.removeAttribute(
+                                        "open",
+                                      );
+                                      event.currentTarget
+                                        .querySelector("summary")
+                                        ?.focus();
+                                    }
+                                  }}
+                                >
+                                  <summary
+                                    aria-label={
+                                      zh
+                                        ? "自动设备选择说明"
+                                        : "Automatic device selection info"
+                                    }
+                                  >
+                                    <Info size={15} aria-hidden="true" />
+                                  </summary>
+                                  <p className="job-advanced-description">
+                                    {zh
+                                      ? `已根据节点自动使用设备 ${rr.automaticDevice}，可在高级配置中更换或删除。`
+                                      : `Device ${rr.automaticDevice} was selected from nodes. Change or remove it in Advanced.`}
+                                  </p>
+                                </details>
+                              )}
+                            </div>
                             <small>
                               {zh
                                 ? "选择设备规格和单 Worker 用量，再设置调度方式"
@@ -1530,6 +1839,13 @@ export function CreateJobModal({
                               }
                             }}
                           />
+                          {unavailableRoles.includes(role) && (
+                            <p className="field-hint field-hint-warning">
+                              {zh
+                                ? "该角色原集群已不可调度，已保留原选择；请重新选择一个可调度的集群。"
+                                : "The original cluster of this role is no longer schedulable. Its previous selection was preserved; choose a schedulable cluster."}
+                            </p>
+                          )}
                         </div>
                         <ResourcePlacementPicker
                           zh={zh}
@@ -1541,11 +1857,22 @@ export function CreateJobModal({
                           placementMode={placementModes[role]}
                           replicas={rr.replicas}
                           gpu={rr.gpu}
-                          devices={rr.devices ?? []}
-                          onChange={(placement) =>
+                          devices={rr.devices.filter(
+                            (device) =>
+                              Boolean(device.name) &&
+                              device.name === placementDevice(rr),
+                          )}
+                          usingDevices={rr.devices.length > 0}
+                          onChange={(placement, mode) =>
                             setRoleResources((previous) => ({
                               ...previous,
-                              [role]: { ...previous[role], ...placement },
+                              [role]: applyDevicePlacement(
+                                previous[role],
+                                placement,
+                                mode,
+                                placementNodes,
+                                reclaimableResources,
+                              ),
                             }))
                           }
                           onPlacementModeChange={(placementMode) =>
@@ -1951,10 +2278,12 @@ export function CreateJobModal({
                             ),
                           )}
                         </div>
-                        <div className="form-section" style={{ marginTop: 12 }}>
-                          <div
-                            className="form-section-head"
-                            style={{ cursor: "pointer" }}
+                        <div className="form-section job-advanced-section">
+                          <button
+                            type="button"
+                            className="job-advanced-toggle"
+                            aria-expanded={Boolean(advancedOpen[role])}
+                            aria-controls={`advanced-${role}`}
                             onClick={() =>
                               setAdvancedOpen((prev) => ({
                                 ...prev,
@@ -1962,151 +2291,300 @@ export function CreateJobModal({
                               }))
                             }
                           >
-                            <small>
-                              {zh ? "高级配置" : "Advanced"}
-                              <span style={{ marginLeft: 8, opacity: 0.6 }}>
-                                {advancedOpen[role] ? "▼" : "▶"}
-                              </span>
-                            </small>
-                          </div>
+                            {zh ? "高级配置" : "Advanced"}
+                            <ChevronDown size={14} aria-hidden="true" />
+                          </button>
                           {advancedOpen[role] && (
-                            <div style={{ paddingTop: 8 }}>
-                              {advancedOpen[role] && (
-                                <>
-                                  <div
-                                    className="mount-row"
-                                    style={{
-                                      gridTemplateColumns:
-                                        "minmax(0, 1fr) 32px",
-                                    }}
+                            <div
+                              className="job-advanced-content"
+                              id={`advanced-${role}`}
+                            >
+                              <section
+                                className="job-device-editor"
+                                aria-label={
+                                  zh ? "设备配置" : "Device configuration"
+                                }
+                              >
+                                <div className="job-advanced-heading">
+                                  <strong>
+                                    {zh ? "设备配置" : "Device configuration"}
+                                  </strong>
+                                  <button
+                                    type="button"
+                                    className="secondary-button"
+                                    onClick={() =>
+                                      updateRR(role, "devices", [
+                                        ...rr.devices,
+                                        { name: "", quantity: "1" },
+                                      ])
+                                    }
                                   >
-                                    <div className="mount-field-box">
-                                      <span>
-                                        {zh
-                                          ? "共享内存 (shm)"
-                                          : "Shared memory (shm)"}
-                                      </span>
+                                    <Plus size={14} />
+                                    {zh ? "添加设备" : "Add device"}
+                                  </button>
+                                </div>
+                                <p className="job-advanced-description">
+                                  {zh
+                                    ? "根据节点自动选择设备，可在此更换或删除；选择后每个 Worker 使用设备，不需要填写设备数量。"
+                                    : "Devices are selected from eligible nodes. Change or remove them here; no device quantity is needed."}
+                                </p>
+                                {rr.devices.length === 0 && (
+                                  <div className="job-device-empty">
+                                    {zh
+                                      ? "未配置设备，可按需添加机械臂、相机等设备资源。"
+                                      : "No devices configured. Add robot, camera, or other device resources as needed."}
+                                  </div>
+                                )}
+                                <div className="job-device-list">
+                                  {rr.devices.map((device, index) => {
+                                    const inventory = deviceOptions.find(
+                                      (option) => option.name === device.name,
+                                    );
+                                    const detailsId = `device-details-${role}-${index}`;
+                                    return (
                                       <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 4,
-                                          padding: "0 8px",
-                                        }}
+                                        key={index}
+                                        className="job-device-row"
                                       >
-                                        <input
-                                          type="text"
-                                          inputMode="numeric"
-                                          value={
-                                            shmDrafts[role] ??
-                                            parseQuantityMi(
-                                              rr.advanced?.sharedMemorySize ??
-                                                "",
+                                        <label className="job-advanced-field">
+                                          <span>
+                                            {zh
+                                              ? "设备资源"
+                                              : "Device resource"}
+                                          </span>
+                                          <select
+                                            value={device.name}
+                                            aria-describedby={
+                                              device.name
+                                                ? detailsId
+                                                : undefined
+                                            }
+                                            onChange={(event) =>
+                                              updateRR(
+                                                role,
+                                                "devices",
+                                                rr.devices.map((item, i) =>
+                                                  i === index
+                                                    ? {
+                                                        ...item,
+                                                        name: event.target
+                                                          .value,
+                                                        quantity: "1",
+                                                      }
+                                                    : item,
+                                                ),
+                                              )
+                                            }
+                                          >
+                                            <option value="">
+                                              {deviceOptions.length
+                                                ? zh
+                                                  ? "选择设备资源"
+                                                  : "Select a device resource"
+                                                : zh
+                                                  ? "当前集群未发现设备"
+                                                  : "No devices discovered in this cluster"}
+                                            </option>
+                                            {!inventory && device.name && (
+                                              <option value={device.name}>
+                                                {device.name} (
+                                                {zh
+                                                  ? "当前不可用"
+                                                  : "unavailable"}
+                                                )
+                                              </option>
+                                            )}
+                                            {deviceOptions.map((option) => (
+                                              <option
+                                                key={option.name}
+                                                value={option.name}
+                                                disabled={rr.devices.some(
+                                                  (item, i) =>
+                                                    i !== index &&
+                                                    item.name === option.name,
+                                                )}
+                                              >
+                                                {option.name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </label>
+                                        <button
+                                          type="button"
+                                          className="icon-button danger job-device-remove"
+                                          aria-label={
+                                            zh
+                                              ? `删除设备 ${index + 1}`
+                                              : `Remove device ${index + 1}`
+                                          }
+                                          title={
+                                            zh ? "删除设备" : "Remove device"
+                                          }
+                                          onClick={() =>
+                                            updateRR(
+                                              role,
+                                              "devices",
+                                              rr.devices.filter(
+                                                (_, i) => i !== index,
+                                              ),
                                             )
                                           }
-                                          onChange={(e) => {
-                                            const raw = e.target.value.trim();
-                                            if (raw === "") {
-                                              setShmDrafts((prev) => ({
-                                                ...prev,
-                                                [role]: "",
-                                              }));
-                                              updateRRAdvanced(
-                                                role,
-                                                "sharedMemorySize",
-                                                "",
-                                              );
-                                              return;
-                                            }
-                                            if (!/^\d+$/.test(raw)) return;
-                                            setShmDrafts((prev) => {
-                                              const next = { ...prev };
-                                              delete next[role];
-                                              return next;
-                                            });
+                                        >
+                                          <Trash2 size={15} />
+                                        </button>
+                                        {device.name && (
+                                          <div
+                                            className="job-device-details"
+                                            id={detailsId}
+                                          >
+                                            <div className="job-device-resource-summary">
+                                              <code>{device.name}</code>
+                                              {rr.automaticDevice ===
+                                                device.name && (
+                                                <span className="job-device-source">
+                                                  {zh
+                                                    ? "根据节点自动添加"
+                                                    : "Added automatically from nodes"}
+                                                </span>
+                                              )}
+                                              <span>
+                                                {inventory
+                                                  ? zh
+                                                    ? `集群空闲 / 总量：${inventory.available} / ${inventory.total}`
+                                                    : `Cluster free / total: ${inventory.available} / ${inventory.total}`
+                                                  : zh
+                                                    ? "当前集群中不可用，请重新选择设备或集群。"
+                                                    : "Unavailable in this cluster. Choose another device or cluster."}
+                                              </span>
+                                            </div>
+                                            {inventory && (
+                                              <div className="job-device-capacity">
+                                                <span>
+                                                  {zh
+                                                    ? "节点空闲 / 总量"
+                                                    : "Node free / total"}
+                                                </span>
+                                                {inventory.nodes.map((node) => (
+                                                  <span
+                                                    className="job-device-node"
+                                                    key={node.name}
+                                                  >
+                                                    <span>{node.name}</span>
+                                                    <b>
+                                                      {node.available} /{" "}
+                                                      {node.total}
+                                                    </b>
+                                                  </span>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                                <p className="job-advanced-description">
+                                  {zh
+                                    ? "设备访问需要节点已配置 Embodied Runtime；分配设备不代表机器人在线或网络已连通。"
+                                    : "Device access requires node-local Embodied Runtime. Allocation does not guarantee robot availability or network connectivity."}
+                                </p>
+                              </section>
+                              <section
+                                className="job-shared-memory-settings"
+                                aria-label={zh ? "共享内存" : "Shared memory"}
+                              >
+                                <div className="job-shared-memory-row">
+                                  <label className="job-advanced-field">
+                                    <strong className="job-advanced-title">
+                                      {zh
+                                        ? "共享内存 (shm)"
+                                        : "Shared memory (shm)"}
+                                    </strong>
+                                    <div className="job-shared-memory-input">
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={
+                                          shmDrafts[role] ??
+                                          parseQuantityMi(
+                                            rr.advanced?.sharedMemorySize ?? "",
+                                          )
+                                        }
+                                        onChange={(e) => {
+                                          const raw = e.target.value.trim();
+                                          if (raw === "") {
+                                            setShmDrafts((prev) => ({
+                                              ...prev,
+                                              [role]: "",
+                                            }));
                                             updateRRAdvanced(
                                               role,
                                               "sharedMemorySize",
-                                              `${raw}Mi`,
+                                              "",
                                             );
-                                          }}
-                                          style={{
-                                            border: "none",
-                                            flex: 1,
-                                            minWidth: 0,
-                                          }}
-                                        />
-                                        <span
-                                          style={{
-                                            fontSize: 11,
-                                            color: "var(--muted, #8a94a6)",
-                                          }}
-                                        >
-                                          Mi
-                                        </span>
-                                      </div>
+                                            return;
+                                          }
+                                          if (!/^\d+$/.test(raw)) return;
+                                          setShmDrafts((prev) => {
+                                            const next = { ...prev };
+                                            delete next[role];
+                                            return next;
+                                          });
+                                          updateRRAdvanced(
+                                            role,
+                                            "sharedMemorySize",
+                                            `${raw}Mi`,
+                                          );
+                                        }}
+                                        aria-label={
+                                          zh
+                                            ? "共享内存大小 (Mi)"
+                                            : "Shared memory size (Mi)"
+                                        }
+                                      />
+                                      <span>Mi</span>
                                     </div>
-                                    <button
-                                      className="icon-button danger"
-                                      onClick={() => {
-                                        setShmDrafts((prev) => {
-                                          const next = { ...prev };
-                                          delete next[role];
-                                          return next;
-                                        });
-                                        setAdvancedOpen((prev) => ({
-                                          ...prev,
-                                          [role]: false,
-                                        }));
-                                        updateRRAdvanced(
-                                          role,
-                                          "sharedMemorySize",
-                                          undefined,
-                                        );
-                                      }}
-                                      title={zh ? "删除" : "Delete"}
-                                    >
-                                      <Trash2 size={14} />
-                                    </button>
-                                  </div>
-                                  {shmCapacityMi > 0 && (
-                                    <small
-                                      style={{
-                                        display: "block",
-                                        marginTop: 4,
-                                        fontSize: 11,
-                                        color:
-                                          Number(
-                                            parseQuantityMi(
-                                              rr.advanced?.sharedMemorySize ??
-                                                "",
-                                            ),
-                                          ) > shmCapacityMi
-                                            ? "#e53e3e"
-                                            : "var(--muted, #8a94a6)",
-                                      }}
-                                    >
-                                      {zh
-                                        ? `节点内存上限: ${formatMi(shmCapacityMi)}`
-                                        : `Node memory limit: ${formatMi(shmCapacityMi)}`}
-                                    </small>
-                                  )}
-                                </>
-                              )}
-                              {!advancedOpen[role] && (
-                                <button
-                                  className="secondary-button"
-                                  onClick={() =>
-                                    setAdvancedOpen((prev) => ({
-                                      ...prev,
-                                      [role]: true,
-                                    }))
-                                  }
-                                >
-                                  <Plus size={14} />
-                                  {zh ? "共享内存" : "Shared memory"}
-                                </button>
-                              )}
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="icon-button danger job-device-remove"
+                                    onClick={() => {
+                                      setShmDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[role];
+                                        return next;
+                                      });
+                                      updateRRAdvanced(
+                                        role,
+                                        "sharedMemorySize",
+                                        undefined,
+                                      );
+                                    }}
+                                    title={
+                                      zh
+                                        ? "清除共享内存配置"
+                                        : "Clear shared memory"
+                                    }
+                                    aria-label={
+                                      zh
+                                        ? "清除共享内存配置"
+                                        : "Clear shared memory"
+                                    }
+                                  >
+                                    <Trash2 size={15} />
+                                  </button>
+                                </div>
+                                {shmCapacityMi > 0 && (
+                                  <p
+                                    className={`job-advanced-description${Number(parseQuantityMi(rr.advanced?.sharedMemorySize ?? "")) > shmCapacityMi ? " job-advanced-error" : ""}`}
+                                  >
+                                    {zh
+                                      ? `节点内存上限：${formatMi(shmCapacityMi)}`
+                                      : `Node memory limit: ${formatMi(shmCapacityMi)}`}
+                                  </p>
+                                )}
+                              </section>
                             </div>
                           )}
                         </div>
@@ -2163,71 +2641,109 @@ export function CreateJobModal({
               </div>
               <div className="form-section">
                 <div className="form-section-head">
-                  <small>{zh ? "跨集群网络" : "Cross-cluster Network"}</small>
+                  <small>{zh ? "运行模式" : "Runtime Mode"}</small>
                 </div>
-                <div
-                  className="field-hint network-domain-summary"
-                  role="status"
-                  title={automaticDomain || undefined}
-                >
-                  {automaticDomain
-                    ? zh
-                      ? `系统已配置网络域，任务将默认启用跨集群网络（${automaticDomain}）。`
-                      : `A network domain is configured. Cross-cluster networking will be enabled automatically (${automaticDomain}).`
-                    : zh
-                      ? "系统尚未配置网络域，任务不会启用跨集群网络。"
-                      : "No network domain is configured. Cross-cluster networking will not be enabled."}
+                <div className="runtime-mode-select">
+                  <button
+                    type="button"
+                    className={`runtime-mode-option${
+                      runtimeMode === "persistent" ? " active" : ""
+                    }`}
+                    onClick={() => setRuntimeMode("persistent")}
+                  >
+                    <div className="runtime-mode-icon">∞</div>
+                    <div className="runtime-mode-content">
+                      <strong>{zh ? "常驻任务" : "Persistent Task"}</strong>
+                      <small>
+                        {zh
+                          ? "任务启动后一直运行，直到手动停止。适合 Ray cluster、参数服务器、长时间训练。"
+                          : "Task runs until manually stopped. Suitable for Ray clusters, parameter servers, long-running training."}
+                      </small>
+                    </div>
+                    <Check size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`runtime-mode-option${
+                      runtimeMode === "ephemeral" ? " active" : ""
+                    }`}
+                    onClick={() => setRuntimeMode("ephemeral")}
+                  >
+                    <div className="runtime-mode-icon">⚡</div>
+                    <div className="runtime-mode-content">
+                      <strong>{zh ? "一次性任务" : "Ephemeral Task"}</strong>
+                      <small>
+                        {zh
+                          ? "任务运行完脚本后自动退出，完成后按 TTL 回收 Job 和 Pod。适合数据处理、评估脚本、批量推理。"
+                          : "Task exits after script completion; the Job and Pods are reclaimed according to TTL after completion. Suitable for data processing, evaluation scripts, batch inference."}
+                      </small>
+                    </div>
+                    <Check size={18} />
+                  </button>
                 </div>
               </div>
               <div className="form-section">
-                <div className="form-section-head">
-                  <small>
+                <label className="ssh-key-select-option">
+                  <input
+                    type="checkbox"
+                    checked={sshEnabled}
+                    disabled={!sshKeysLoaded}
+                    onChange={(event) => {
+                      const enabled = event.target.checked;
+                      setSSHEnabled(enabled);
+                      setSSHPublicKeys(
+                        enabled ? initialJobSSHKeys(sshKeys, cloneKeys) : [],
+                      );
+                    }}
+                  />
+                  <strong>{zh ? "启用 SSH 访问" : "Enable SSH access"}</strong>
+                </label>
+                {sshEnabled && (
+                  <>
+                    <small>{zh ? "我的公钥" : "My public keys"}</small>
+                    {renderSSHKeys(sshKeys)}
+                    {editJob &&
+                      sshKeysLoaded &&
+                      partitionSelectableSSHPublicKeys(
+                        sshPublicKeys,
+                        sshKeys,
+                      ).orphaned.map((key) => (
+                        <label className="ssh-key-select-option" key={key}>
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={() =>
+                              setSSHPublicKeys((current) =>
+                                current.filter((value) => value !== key),
+                              )
+                            }
+                          />
+                          <span title={key}>
+                            {zh ? "已保存的公钥" : "Saved public key"} · {key}
+                          </span>
+                        </label>
+                      ))}
+                  </>
+                )}
+                {sshDirectoryError && (
+                  <small className="field-hint field-hint-warning" role="alert">
                     {zh
-                      ? "SSH 公钥注入 (可选)"
-                      : "SSH Public Key Injection (optional)"}
+                      ? "无法读取个人 SSH 公钥。"
+                      : "Your SSH public keys could not be loaded."}{" "}
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => setSSHDirectoryRetry((n) => n + 1)}
+                    >
+                      {zh ? "重试" : "Retry"}
+                    </button>
                   </small>
-                </div>
-                <div className="ssh-key-select-list">
-                  {selectableSSHKeys.map(({ publicKey, owners }) => {
-                    const selected = sshPublicKeys.includes(publicKey);
-                    const ownerLabel = owners
-                      .map(({ user }) => user)
-                      .join(", ");
-                    const label = `${ownerLabel} (${publicKey.slice(0, 40)}...)`;
-
-                    return (
-                      <label
-                        className={`ssh-key-select-option${selected ? " selected" : ""}`}
-                        key={publicKey}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={selected}
-                          onChange={() =>
-                            setSSHPublicKeys((current) =>
-                              selected
-                                ? current.filter((key) => key !== publicKey)
-                                : [...current, publicKey],
-                            )
-                          }
-                        />
-                        <span title={publicKey}>{label}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-                {sshKeysLoaded && sshKeys.length === 0 && (
+                )}
+                {sshEnabled && sshKeysLoaded && sshKeys.length === 0 && (
                   <small className="field-hint">
                     {zh
                       ? "未找到 SSH 公钥，请先在 SSH 公钥管理页面添加。"
                       : "No SSH keys found. Add keys in the SSH Key Management page first."}
-                  </small>
-                )}
-                {droppedSSHKeyCount > 0 && (
-                  <small className="field-hint field-hint-warning">
-                    {zh
-                      ? `已移除 ${droppedSSHKeyCount} 个公钥：其用户记录已从 SSH 公钥管理中删除，不会注入到新任务。`
-                      : `Removed ${droppedSSHKeyCount} public key(s): their owner records were deleted from SSH key management and will not be injected into the new job.`}
                   </small>
                 )}
                 {sshPublicKey && (
@@ -2295,11 +2811,6 @@ export function CreateJobModal({
                       : "Review the final resource definition before submitting. The job ID (metadata.name) is assigned by the server on submit."}
                 </small>
               </div>
-              {error && (
-                <div className="cert-error" style={{ marginBottom: 12 }}>
-                  {error}
-                </div>
-              )}
               <pre>{yaml}</pre>
             </div>
           )}
@@ -2346,7 +2857,12 @@ export function CreateJobModal({
             ) : (
               <button
                 className="primary-button"
-                disabled={submitting || roles.length === 0}
+                disabled={
+                  submitting ||
+                  editRecovery?.refreshing ||
+                  !!candidate ||
+                  roles.length === 0
+                }
                 onClick={handleSubmit}
               >
                 {submitting
@@ -2374,9 +2890,9 @@ export function CreateJobModal({
 }
 import {
   clustersApi,
-  domainsApi,
   imagesApi,
   jobsApi,
+  type JobEditTarget,
   sshKeysApi,
   storageClassesApi,
   tasksApi,

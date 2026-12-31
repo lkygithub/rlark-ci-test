@@ -30,7 +30,15 @@ import {
   isBusinessWorkerNode,
 } from "../utils/nodes";
 import { buildNodeWorkloads } from "../utils/nodeWorkloads";
-import { nodeConnectionState } from "../utils/nodeState";
+import {
+  isNodeOnlyCluster,
+  supportsServiceAccess,
+  clusterManagementLabel,
+  nodeInventorySummary,
+  clusterAccessLabel,
+  clusterAccessReasonDetail,
+} from "../utils/clusterManagement";
+import { resolveClusterClientID } from "../utils/enrollment";
 import {
   ColumnFilterButton,
   MetricCard,
@@ -41,6 +49,12 @@ import {
 } from "../components/shared";
 import { ColumnFilterPopover } from "../components/ColumnFilterPopover";
 import { NodeResourceBrowser } from "../components/NodeResourceBrowser";
+import { ClusterAccess } from "../components/ClusterAccess";
+import { ClusterRouting } from "../components/ClusterRouting";
+import { CreateClusterPage } from "../admin/CreateCluster";
+import { ModalDialog } from "../components/ModalDialog";
+import { useConfirm } from "../components/ConfirmDialog";
+import { canLeaveEnrollment } from "../utils/enrollmentNavigation";
 import {
   clustersApi,
   dataPlaneNodesApi,
@@ -140,9 +154,10 @@ function aggregateClusterNodes(
     ...cluster,
     type: cluster.type || inferredType,
     totalNodes,
+    nodeServiceOnly: isNodeOnlyCluster(cluster),
     offlineNodes: Math.max(
       0,
-      totalNodes - (cluster.readyNodes ?? cluster.onlineNodes),
+      totalNodes - (cluster.connectedNodes ?? cluster.onlineNodes),
     ),
     cloudNodes: categories.cloud,
     embodiedNodes: categories.edge,
@@ -184,6 +199,8 @@ function normalizeClusterSummary(
     onlineNodes,
     offlineNodes,
     readyNodes: cluster.readyNodes ?? onlineNodes,
+    connectedNodes: cluster.connectedNodes,
+    nodeServiceOnly: isNodeOnlyCluster(cluster),
     degradedNodes: cluster.degradedNodes ?? 0,
     disconnectedNodes: cluster.disconnectedNodes ?? 0,
     unschedulableNodes: cluster.unschedulableNodes ?? 0,
@@ -228,16 +245,27 @@ export function ClusterManagementPage({
   onSelectNode,
   workerOnly = false,
   adminMode = false,
+  onCreateCluster,
+  creating = false,
+  onCancelCreate,
 }: {
   copy: Copy;
   selectedClusterID?: string;
   onSelectCluster: (id?: string) => void;
-  onSelectNode: (name: string) => void;
+  onSelectNode: (name: string, namespace?: string) => void;
   workerOnly?: boolean;
   adminMode?: boolean;
+  onCreateCluster?: () => void;
+  creating?: boolean;
+  onCancelCreate?: () => void;
 }) {
   const zh = c.nav.overview === "总览";
+  const { confirm: ask, confirmDialog } = useConfirm(zh);
   const [clusters, setClusters] = useState<ClusterSummary[]>([]);
+  const [detailTab, setDetailTab] = useState<
+    "overview" | "nodes" | "access" | "services"
+  >("overview");
+  useEffect(() => setDetailTab("overview"), [selectedClusterID]);
   const [detailNodes, setDetailNodes] = useState<CRDNode[]>([]);
   const [nodeWorkloads, setNodeWorkloads] = useState<
     Record<string, { jobs: string[]; workers: number }>
@@ -297,7 +325,7 @@ export function ClusterManagementPage({
       setError(e instanceof Error ? e.message : String(e));
     }
 
-    let resolvedClusters: ClusterSummary[] = [];
+    let resolvedClusters: ClusterSummary[] | undefined;
     try {
       const rawClusters = await clustersApi.list<ClusterSummary>();
       resolvedClusters = rawClusters.map((cluster) =>
@@ -306,15 +334,18 @@ export function ClusterManagementPage({
           aggregateClusterNodes(cluster, resolvedNodes, workerOnly),
         ),
       );
-    } catch {
-      resolvedClusters = [];
-    }
-    if (!adminMode) {
-      resolvedClusters = resolvedClusters.filter(
-        (cluster) => cluster.phase !== "Delisted",
-      );
+      if (!adminMode) {
+        resolvedClusters = resolvedClusters.filter(
+          (cluster) => cluster.phase !== "Delisted",
+        );
+      }
+    } catch (e) {
+      // Keep the current list (and any open access dialog) mounted when a
+      // periodic refresh fails; the visible error asks the operator to retry.
+      setError(e instanceof Error ? e.message : String(e));
     }
 
+    let detailCluster: ClusterSummary | undefined;
     if (selectedClusterID) {
       try {
         const detail = await clustersApi.get<
@@ -354,22 +385,32 @@ export function ClusterManagementPage({
             ? detailNodeSource.filter(isBusinessWorkerNode)
             : detailNodeSource,
         );
-        if (!resolvedClusters.some((cluster) => cluster.id === detail.id)) {
-          resolvedClusters = [
-            normalizeClusterSummary(
-              detail,
-              aggregateClusterNodes(detail, resolvedNodes, workerOnly),
-            ),
-            ...resolvedClusters,
-          ];
-        }
-      } catch {
-        setDetailNodes([]);
+        detailCluster = normalizeClusterSummary(
+          detail,
+          aggregateClusterNodes(detail, resolvedNodes, workerOnly),
+        );
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
       }
     } else {
       setDetailNodes([]);
     }
-    setClusters(resolvedClusters);
+    if (resolvedClusters) {
+      if (detailCluster) {
+        resolvedClusters = [
+          detailCluster,
+          ...resolvedClusters.filter(
+            (cluster) => cluster.id !== detailCluster.id,
+          ),
+        ];
+      }
+      setClusters(resolvedClusters);
+    } else if (detailCluster) {
+      setClusters((previous) => [
+        detailCluster,
+        ...previous.filter((cluster) => cluster.id !== detailCluster.id),
+      ]);
+    }
     setLoading(false);
   };
 
@@ -418,18 +459,20 @@ export function ClusterManagementPage({
   const toggleNodeCordon = async (node: CRDNode) => {
     const willCordon = !node.spec.unschedulable;
     if (
-      !confirm(
-        willCordon
+      !(await ask({
+        message: willCordon
           ? zh
             ? `确认对节点"${node.metadata.name}"执行暂停调度吗？执行后将停止把新的 RLark 任务调度到该节点，节点上的其他工作负载不受影响，已运行任务也不会被终止。`
             : `Pause scheduling on node "${node.metadata.name}"? New RLark tasks will stop being scheduled to it. Other workloads on the node are unaffected and running tasks remain active.`
           : zh
-            ? `确认对节点"${node.metadata.name}"执行恢复调度吗？仅恢复向该节点调度新任务；被排空停止的任务需先取消驱逐才会恢复。`
-            : `Resume scheduling on node "${node.metadata.name}"? This only allows new tasks to be scheduled to it; tasks stopped by a drain resume only after you cancel the drain.`,
-      )
+            ? `确认对节点"${node.metadata.name}"执行恢复调度吗？仅允许调度新任务；被排空停止的任务仍需显式启动其 Job。`
+            : `Resume scheduling on node "${node.metadata.name}"? This only allows new tasks; drained workloads still require explicitly starting their Job.`,
+        confirmLabel: zh ? "确认" : "Confirm",
+        danger: willCordon,
+      }))
     )
       return;
-    setCordoningNode(node.metadata.name);
+    setCordoningNode(`${node.metadata.namespace ?? ""}/${node.metadata.name}`);
     setError("");
     const namespace = node.metadata.namespace ?? "";
     try {
@@ -456,14 +499,16 @@ export function ClusterManagementPage({
 
   const drainNode = async (node: CRDNode) => {
     if (
-      !confirm(
-        zh
-          ? `确认对节点"${node.metadata.name}"执行排空吗？将停止该节点接收新任务，并尝试将现有任务重调度到其他节点。`
-          : `Drain node "${node.metadata.name}"? It will stop accepting new tasks and attempt to reschedule running tasks to other nodes.`,
-      )
+      !(await ask({
+        message: zh
+          ? `确认对节点"${node.metadata.name}"执行排空吗？将暂停调度并停止已证明归属的 RLark 任务；不会自动迁移任务，后续需显式启动其 Job。`
+          : `Drain node "${node.metadata.name}"? This pauses scheduling and stops proven-owned RLark workloads. It does not automatically migrate them; explicitly start their Job afterwards.`,
+        confirmLabel: zh ? "排空" : "Drain",
+        danger: true,
+      }))
     )
       return;
-    setDrainingNode(node.metadata.name);
+    setDrainingNode(`${node.metadata.namespace ?? ""}/${node.metadata.name}`);
     setError("");
     try {
       await nodesApi.drain(node.metadata.name, node.metadata.namespace ?? "");
@@ -477,14 +522,15 @@ export function ClusterManagementPage({
 
   const undrainNode = async (node: CRDNode) => {
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认取消节点"${node.metadata.name}"的排空请求吗？`
           : `Cancel the drain request for node "${node.metadata.name}"?`,
-      )
+        confirmLabel: zh ? "取消排空" : "Undrain",
+      }))
     )
       return;
-    setDrainingNode(node.metadata.name);
+    setDrainingNode(`${node.metadata.namespace ?? ""}/${node.metadata.name}`);
     setError("");
     try {
       await nodesApi.undrain(node.metadata.name, node.metadata.namespace ?? "");
@@ -497,14 +543,8 @@ export function ClusterManagementPage({
   };
 
   const unmanageNode = async (node: CRDNode) => {
-    // 取消纳管前置检查:节点必须已 cordon (unschedulable=true)。
-    // 例外:Agent 离线/未连接的节点无法接收新任务、也无处执行暂停调度，
-    // 因此允许直接取消纳管（与后端 ensureNodeCordoned 的判定保持一致）。
-    if (
-      !node.spec.unschedulable &&
-      nodeConnectionState(node).kind === "connected"
-    ) {
-      alert(
+    if (!node.spec.unschedulable) {
+      setError(
         zh
           ? `节点 "${node.metadata.name}" 尚未暂停调度。请先对该节点执行暂停调度，再取消纳管，避免取消纳管过程中有新任务被调度上来。`
           : `Scheduling has not been paused on node "${node.metadata.name}" yet. Pause scheduling on it first to stop new task placement before unmanaging, so no new workloads are placed on it during the transition.`,
@@ -512,14 +552,16 @@ export function ClusterManagementPage({
       return;
     }
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认取消纳管节点 "${node.metadata.name}"？数据面 K8s Node 的 rlark.io/enabled 标签将被移除，agent 不再为其上报状态。此操作不会删除 K8s 节点或其中的运行任务。\n\n注意：取消纳管后节点可能需要 30~60 秒才会从列表中消失，具体取决于 agent 心跳间隔和控制器同步延迟。`
           : `Unmanage node "${node.metadata.name}"? The rlark.io/enabled label on the data-plane K8s Node will be removed and the agent will stop reporting status. This will not delete the K8s node or running tasks.\n\nNote: the node may take 30~60 seconds to disappear from the list after unmanagement, depending on the agent heartbeat interval and controller sync delay.`,
-      )
+        confirmLabel: zh ? "取消纳管" : "Unmanage",
+        danger: true,
+      }))
     )
       return;
-    setRemovingNode(node.metadata.name);
+    setRemovingNode(`${node.metadata.namespace ?? ""}/${node.metadata.name}`);
     setError("");
     try {
       const agentID = (node.metadata.namespace ?? "").replace(/^rlark-/, "");
@@ -560,7 +602,9 @@ export function ClusterManagementPage({
     const visibleDetailNodes = detailNodes;
     const onlineRate = selectedCluster.totalNodes
       ? Math.round(
-          (selectedCluster.onlineNodes / selectedCluster.totalNodes) * 100,
+          ((selectedCluster.connectedNodes ?? selectedCluster.onlineNodes) /
+            selectedCluster.totalNodes) *
+            100,
         )
       : 0;
     return (
@@ -585,7 +629,14 @@ export function ClusterManagementPage({
               <CloudCog size={24} />
             </span>
             <div>
-              <small>{selectedCluster.type || (zh ? "集群" : "Cluster")}</small>
+              <small>
+                {clusterManagementLabel(selectedCluster, zh)} ·{" "}
+                {selectedCluster.type
+                  ? clusterTypeLabel(selectedCluster.type, zh)
+                  : zh
+                    ? "集群"
+                    : "Cluster"}
+              </small>
               <h2>{selectedCluster.name}</h2>
               <p>
                 <MapPin size={13} />
@@ -596,68 +647,260 @@ export function ClusterManagementPage({
               </p>
             </div>
           </div>
-          <ClusterStatus phase={selectedCluster.phase} zh={zh} />
-        </section>
-
-        <section className="cluster-detail-metrics">
-          <MetricCard
-            icon={Server}
-            tone="blue"
-            label={zh ? "节点总数" : "Nodes"}
-            value={`${selectedCluster.totalNodes}`}
-            note={`${selectedCluster.readyNodes ?? selectedCluster.onlineNodes} ${zh ? "可调度就绪" : "schedulable ready"}`}
-          />
-          <MetricCard
-            icon={Activity}
-            tone="mint"
-            label={zh ? "可用率" : "Availability"}
-            value={`${onlineRate}%`}
-            note={`${selectedCluster.readyNodes ?? selectedCluster.onlineNodes}/${selectedCluster.totalNodes}`}
-          />
-          <MetricCard
-            icon={Network}
-            tone="orange"
-            label={zh ? "异常节点" : "Impaired nodes"}
-            value={`${(selectedCluster.degradedNodes ?? 0) + (selectedCluster.disconnectedNodes ?? 0)}`}
-            note={`${selectedCluster.degradedNodes ?? 0} ${zh ? "降级" : "degraded"} · ${selectedCluster.disconnectedNodes ?? 0} ${zh ? "失联" : "disconnected"} · ${selectedCluster.unschedulableNodes ?? 0} ${zh ? "不可调度" : "unschedulable"}`}
-          />
-          <MetricCard
-            icon={Bot}
-            tone="purple"
-            label={zh ? "运行任务" : "Running jobs"}
-            value={`${selectedCluster.runningJobs}`}
-            note={zh ? "任务状态统计" : "From task status"}
-          />
-        </section>
-
-        <section className="cluster-detail-nodes">
-          <div className="section-heading compact">
-            <div>
-              <span className="eyebrow">
-                {zh ? "集群节点" : "Cluster nodes"}
-              </span>
-              <h2>{zh ? "节点资源" : "Node resources"}</h2>
-            </div>
+          <div className="cluster-detail-state">
+            <ClusterStatus phase={selectedCluster.phase} zh={zh} />
+            <small>
+              {selectedCluster.nodeServiceOnly
+                ? `${clusterAccessLabel(selectedCluster, zh)} · ${zh ? "Cluster Agent 不适用" : "Cluster Agent not applicable"}`
+                : `Cluster Agent · ${clusterAccessLabel(selectedCluster, zh)}`}
+            </small>
           </div>
-          <NodeResourceBrowser
-            nodes={visibleDetailNodes}
-            copy={c}
-            onRefresh={handleRefresh}
-            refreshing={refreshing}
-            onSelectNode={onSelectNode}
-            nodeWorkloads={nodeWorkloads}
-            onToggleScheduling={adminMode ? toggleNodeCordon : undefined}
-            updatingNode={
-              adminMode ? (cordoningNode ?? drainingNode ?? removingNode) : null
-            }
-            onUnmanageNode={adminMode ? unmanageNode : undefined}
-            onDrainNode={adminMode ? drainNode : undefined}
-            onUndrainNode={adminMode ? undrainNode : undefined}
-            compact
-          />
         </section>
 
-        {adminMode && <DataPlaneNodesPanel cluster={selectedCluster} zh={zh} />}
+        {error && (
+          <div className="cert-error" role="alert" style={{ marginBottom: 12 }}>
+            {error}
+          </div>
+        )}
+        <div
+          className="sub-tabs resource-section-tabs"
+          role="tablist"
+          aria-label={zh ? "集群详情分区" : "Cluster sections"}
+        >
+          {(
+            [
+              ["overview", zh ? "概览" : "Overview"],
+              ["nodes", zh ? "节点资源" : "Node resources"],
+              ...(adminMode
+                ? [
+                    ["access", zh ? "接入管理" : "Access management"],
+                    ["services", zh ? "服务访问" : "Service access"],
+                  ]
+                : []),
+            ] as [typeof detailTab, string][]
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              role="tab"
+              id={`cluster-tab-${id}`}
+              className={detailTab === id ? "active" : ""}
+              aria-selected={detailTab === id}
+              aria-controls={`cluster-panel-${id}`}
+              onClick={() => {
+                if (id !== detailTab && canLeaveEnrollment()) setDetailTab(id);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {detailTab === "overview" && (
+          <div
+            role="tabpanel"
+            id="cluster-panel-overview"
+            aria-labelledby="cluster-tab-overview"
+            className="cluster-detail-overview"
+          >
+            <section className="cluster-detail-metrics">
+              <MetricCard
+                icon={Server}
+                tone="blue"
+                label={zh ? "节点总数" : "Nodes"}
+                value={`${selectedCluster.totalNodes}`}
+                note={
+                  selectedCluster.nodeServiceOnly
+                    ? `${selectedCluster.connectedNodes ?? selectedCluster.onlineNodes} ${zh ? "节点已连接" : "nodes connected"} · ${selectedCluster.healthyServiceNodes ?? 0} ${zh ? "节点服务健康" : "services healthy"}`
+                    : `${selectedCluster.connectedNodes ?? selectedCluster.onlineNodes} ${zh ? "节点已连接" : "nodes connected"} · ${selectedCluster.readyNodes ?? selectedCluster.onlineNodes} ${zh ? "执行就绪" : "execution ready"}`
+                }
+              />
+              <MetricCard
+                icon={Activity}
+                tone="mint"
+                label={zh ? "节点连接率" : "Node connection rate"}
+                value={`${onlineRate}%`}
+                note={`${selectedCluster.connectedNodes ?? selectedCluster.onlineNodes}/${selectedCluster.totalNodes}`}
+              />
+              <MetricCard
+                icon={Network}
+                tone="orange"
+                label={zh ? "异常节点" : "Impaired nodes"}
+                value={`${(selectedCluster.degradedNodes ?? 0) + (selectedCluster.disconnectedNodes ?? 0)}`}
+                note={`${selectedCluster.degradedNodes ?? 0} ${zh ? "降级" : "degraded"} · ${selectedCluster.disconnectedNodes ?? 0} ${zh ? "失联" : "disconnected"} · ${selectedCluster.unschedulableNodes ?? 0} ${zh ? "不可调度" : "unschedulable"}`}
+              />
+              <MetricCard
+                icon={Bot}
+                tone="purple"
+                label={zh ? "运行任务" : "Running jobs"}
+                value={
+                  selectedCluster.nodeServiceOnly
+                    ? "—"
+                    : `${selectedCluster.runningJobs}`
+                }
+                note={
+                  selectedCluster.nodeServiceOnly
+                    ? zh
+                      ? "未采集工作负载"
+                      : "Workloads are not observed"
+                    : zh
+                      ? "任务状态统计"
+                      : "From task status"
+                }
+              />
+            </section>
+            <section className="panel cluster-facts-panel">
+              <div className="cluster-facts-head">
+                <div>
+                  <span className="eyebrow">
+                    {zh ? "纳管信息" : "Management"}
+                  </span>
+                  <h3>{zh ? "集群信息" : "Cluster facts"}</h3>
+                </div>
+              </div>
+              <dl className="cluster-fact-list">
+                <div>
+                  <dt>{zh ? "集群 ID" : "Cluster ID"}</dt>
+                  <dd>
+                    <code>
+                      {resolveClusterClientID(selectedCluster) || "—"}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>{zh ? "接入状态" : "Access status"}</dt>
+                  <dd>
+                    {clusterAccessLabel(selectedCluster, zh)}
+                    {clusterAccessReasonDetail(selectedCluster, zh) && (
+                      <small>
+                        {clusterAccessReasonDetail(selectedCluster, zh)}
+                      </small>
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>{zh ? "管理命名空间" : "Management namespace"}</dt>
+                  <dd>
+                    <code>{selectedCluster.agentNamespace || "—"}</code>
+                    {selectedCluster.agentNamespaceConflict && (
+                      <small role="alert">
+                        {zh
+                          ? "命名空间被多个集群声明"
+                          : "Namespace claimed by more than one cluster"}
+                      </small>
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>{zh ? "节点运行时" : "Node runtimes"}</dt>
+                  <dd>
+                    {Object.entries(selectedCluster.nodeRuntimeCounts ?? {})
+                      .map(([kind, count]) => `${kind} × ${count}`)
+                      .join(" · ") || (zh ? "未采集" : "Not observed")}
+                  </dd>
+                </div>
+                {selectedCluster.nodeServiceOnly &&
+                  selectedCluster.healthyServiceNodes !== undefined && (
+                    <div>
+                      <dt>{zh ? "健康服务节点" : "Healthy service nodes"}</dt>
+                      <dd>
+                        {selectedCluster.healthyServiceNodes}
+                        <small>
+                          {zh
+                            ? "来自接入状态报告"
+                            : "From the reported access status"}
+                        </small>
+                      </dd>
+                    </div>
+                  )}
+                <div>
+                  <dt>{zh ? "描述" : "Description"}</dt>
+                  <dd>
+                    {selectedCluster.description || (zh ? "未填写" : "Not set")}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+        )}
+
+        {detailTab === "nodes" && (
+          <section
+            role="tabpanel"
+            id="cluster-panel-nodes"
+            aria-labelledby="cluster-tab-nodes"
+            className="cluster-detail-nodes"
+          >
+            <NodeResourceBrowser
+              nodes={visibleDetailNodes}
+              copy={c}
+              onRefresh={handleRefresh}
+              refreshing={refreshing}
+              onSelectNode={onSelectNode}
+              nodeWorkloads={nodeWorkloads}
+              onToggleScheduling={adminMode ? toggleNodeCordon : undefined}
+              updatingNode={
+                adminMode
+                  ? (cordoningNode ?? drainingNode ?? removingNode)
+                  : null
+              }
+              onUnmanageNode={adminMode ? unmanageNode : undefined}
+              onDrainNode={adminMode ? drainNode : undefined}
+              onUndrainNode={adminMode ? undrainNode : undefined}
+              compact
+            />
+            {adminMode && !selectedCluster.nodeServiceOnly && (
+              <DataPlaneNodesPanel cluster={selectedCluster} zh={zh} />
+            )}
+          </section>
+        )}
+        {detailTab === "access" && adminMode && (
+          <div
+            role="tabpanel"
+            id="cluster-panel-access"
+            aria-labelledby="cluster-tab-access"
+          >
+            <ClusterAccess
+              key={`${selectedCluster.id}:${selectedCluster.uid}`}
+              cluster={selectedCluster}
+              nodes={visibleDetailNodes}
+              zh={zh}
+              onRefresh={handleRefresh}
+              refreshing={refreshing}
+            />
+          </div>
+        )}
+        {detailTab === "services" && adminMode && (
+          <div
+            role="tabpanel"
+            id="cluster-panel-services"
+            aria-labelledby="cluster-tab-services"
+          >
+            {supportsServiceAccess(selectedCluster) ? (
+              <ClusterRouting
+                key={selectedCluster.uid ?? selectedCluster.id}
+                id={selectedCluster.id}
+                uid={selectedCluster.uid}
+                zh={zh}
+              />
+            ) : (
+              <section className="panel service-access-unavailable">
+                <span className="routing-icon">
+                  <Network size={20} />
+                </span>
+                <h3>
+                  {zh
+                    ? "当前集群模式不支持服务访问配置"
+                    : "Service access settings are unavailable in this cluster mode"}
+                </h3>
+                <p>
+                  {zh
+                    ? "目前仅支持统一接入的 Kubernetes 集群。"
+                    : "Only centrally managed Kubernetes clusters support these settings."}
+                </p>
+              </section>
+            )}
+          </div>
+        )}
+        {confirmDialog}
       </div>
     );
   }
@@ -676,6 +919,11 @@ export function ClusterManagementPage({
               : "Review cluster health and capacity, then open a cluster for details."}
           </p>
         </div>
+        {adminMode && onCreateCluster && (
+          <button className="primary-button" onClick={onCreateCluster}>
+            {zh ? "创建集群" : "Create cluster"}
+          </button>
+        )}
       </div>
       <PageToolbar
         placeholder={
@@ -730,7 +978,11 @@ export function ClusterManagementPage({
               const delistOrDeleteDisabled =
                 drainDisabled || cluster.runningJobs !== 0;
               const rate = cluster.totalNodes
-                ? Math.round((cluster.onlineNodes / cluster.totalNodes) * 100)
+                ? Math.round(
+                    ((cluster.connectedNodes ?? cluster.onlineNodes) /
+                      cluster.totalNodes) *
+                      100,
+                  )
                 : 0;
               return (
                 <div
@@ -759,13 +1011,21 @@ export function ClusterManagementPage({
                     </span>
                   </span>
                   <span className="cluster-type-chip">
+                    {clusterManagementLabel(cluster, zh)} ·{" "}
                     {clusterTypeLabel(cluster.type, zh)}
                     {cluster.agentNamespaceConflict &&
                       (zh ? " · 命名空间冲突" : " · Namespace conflict")}
                   </span>
                   <strong>{cluster.totalNodes}</strong>
-                  <span>{cluster.onlineNodes}</span>
-                  <span>{cluster.offlineNodes}</span>
+                  <span>{cluster.connectedNodes ?? cluster.onlineNodes}</span>
+                  <span>
+                    {cluster.connectedNodes === undefined
+                      ? cluster.offlineNodes
+                      : Math.max(
+                          0,
+                          cluster.totalNodes - cluster.connectedNodes,
+                        )}
+                  </span>
                   <span className="cluster-list-rate">
                     <i>
                       <b style={{ width: `${rate}%` }} />
@@ -773,7 +1033,7 @@ export function ClusterManagementPage({
                     <small>{rate}%</small>
                   </span>
                   <ClusterStatus phase={cluster.phase} zh={zh} />
-                  {adminMode ? (
+                  {adminMode && !cluster.nodeServiceOnly ? (
                     <span
                       className="cluster-actions"
                       ref={
@@ -947,6 +1207,16 @@ export function ClusterManagementPage({
           label={zh ? "正在刷新集群列表" : "Refreshing cluster list"}
         />
       </section>
+      {adminMode && creating && (
+        <CreateClusterPage
+          lang={zh ? "zh" : "en"}
+          onClose={() => {
+            onCancelCreate?.();
+            void handleRefresh();
+          }}
+          onSelectCluster={onSelectCluster}
+        />
+      )}
       {confirmation && (
         <ClusterActionConfirmDialog
           cluster={confirmation.cluster}
@@ -987,6 +1257,7 @@ export function ClusterManagementPage({
         onPageSizeChange={setPageSize}
         zh={zh}
       />
+      {confirmDialog}
     </div>
   );
 }
@@ -1041,45 +1312,14 @@ function ClusterActionConfirmDialog({
         };
 
   return (
-    <div
-      className="modal-backdrop job-lifecycle-backdrop"
-      onMouseDown={(event) =>
-        event.target === event.currentTarget && !pending && onClose()
-      }
-    >
-      <section
-        className="modal job-lifecycle-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="cluster-action-title"
-      >
-        <div className="job-lifecycle-head cluster-action-confirm-head">
-          <div>
-            <span className="eyebrow">{content.eyebrow}</span>
-            <h2 id="cluster-action-title">{content.title}</h2>
-          </div>
-          <button
-            className="icon-button"
-            onClick={onClose}
-            disabled={pending}
-            aria-label={zh ? "关闭" : "Close"}
-          >
-            ×
-          </button>
-        </div>
-        <div className="job-lifecycle-body">
-          <p>{content.description}</p>
-          <div className="delete-job-target">
-            <span>{zh ? "目标集群" : "Target cluster"}</span>
-            <strong>{cluster.name}</strong>
-          </div>
-          {error && (
-            <div className="delete-job-error" role="alert">
-              {error}
-            </div>
-          )}
-        </div>
-        <div className="job-lifecycle-actions">
+    <ModalDialog
+      title={content.title}
+      pending={pending}
+      onClose={onClose}
+      className="cluster-action-confirm-dialog"
+      dismissOnBackdrop
+      actions={
+        <>
           <button
             className="secondary-button"
             onClick={onClose}
@@ -1088,15 +1328,28 @@ function ClusterActionConfirmDialog({
             {zh ? "取消" : "Cancel"}
           </button>
           <button
-            className={content.danger ? "danger-button" : "primary-button"}
+            className={
+              content.danger ? "primary-button danger" : "primary-button"
+            }
             onClick={() => void onConfirm()}
             disabled={pending}
           >
             {pending ? content.pending : content.confirm}
           </button>
+        </>
+      }
+    >
+      <p>{content.description}</p>
+      <div className="delete-job-target">
+        <span>{zh ? "目标集群" : "Target cluster"}</span>
+        <strong>{cluster.name}</strong>
+      </div>
+      {error && (
+        <div className="delete-job-error" role="alert">
+          {error}
         </div>
-      </section>
-    </div>
+      )}
+    </ModalDialog>
   );
 }
 
@@ -1260,6 +1513,7 @@ function DataPlaneNodesPanel({
   cluster: ClusterSummary;
   zh: boolean;
 }) {
+  const { confirm: ask, confirmDialog } = useConfirm(zh);
   const [data, setData] = useState<ClusterDataPlaneNodes | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -1293,11 +1547,12 @@ function DataPlaneNodesPanel({
 
   const manageNode = async (nodeName: string) => {
     if (
-      !confirm(
-        zh
+      !(await ask({
+        message: zh
           ? `确认纳管节点 "${nodeName}"？纳管后 agent 将为其创建 RLark Node 资源并开始上报状态。`
           : `Manage node "${nodeName}"? The agent will create an RLark Node resource and start reporting status.`,
-      )
+        confirmLabel: zh ? "纳管" : "Manage",
+      }))
     )
       return;
     setManagingNode({ agentId, nodeName });
@@ -1342,17 +1597,7 @@ function DataPlaneNodesPanel({
             ? zh
               ? "加载中..."
               : "Loading..."
-            : !data
-              ? zh
-                ? "暂无数据"
-                : "No data"
-              : data.error
-                ? zh
-                  ? `获取失败: ${data.error}`
-                  : `Failed: ${data.error}`
-                : zh
-                  ? `${sortedUnmanaged.length} 未纳管 · ${allNodes.length - sortedUnmanaged.length} 已纳管`
-                  : `${sortedUnmanaged.length} unmanaged · ${allNodes.length - sortedUnmanaged.length} managed`}
+            : nodeInventorySummary(data, zh)}
         </span>
       </div>
       {error && (
@@ -1373,14 +1618,16 @@ function DataPlaneNodesPanel({
               <div className="node-resource-empty">
                 <Server size={22} />
                 <strong>
-                  {zh
-                    ? "该集群所有节点均已纳管"
-                    : "All nodes in this cluster are already managed"}
+                  {zh ? "暂无可纳管节点" : "No nodes available to manage"}
                 </strong>
                 <small>
-                  {zh
-                    ? "无需添加新的 rlark.io/enabled=true 标签"
-                    : "No additional rlark.io/enabled=true labels needed"}
+                  {allNodes.length
+                    ? zh
+                      ? "该集群所有节点均已纳管"
+                      : "All nodes in this cluster are already managed"
+                    : zh
+                      ? "该集群没有 Kubernetes 节点"
+                      : "This cluster has no Kubernetes nodes"}
                 </small>
               </div>
             ) : (
@@ -1436,6 +1683,7 @@ function DataPlaneNodesPanel({
           </div>
         </div>
       )}
+      {confirmDialog}
     </section>
   );
 }

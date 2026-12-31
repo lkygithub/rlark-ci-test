@@ -1,12 +1,15 @@
 # Platform User Guide
 
-This guide assumes an administrator has deployed the control plane and onboarded at least one data-plane cluster. Platform users can then discover available resources, submit jobs, inspect Workers, use WebTerminal, and manage storage and SSH keys.
+## Tenants and users
 
-Choose the task you want to complete:
+| Your role | Common tasks | Guide |
+| --- | --- | --- |
+| Tenant member | Sign in, switch workspaces, change your username or password, and check your role | [Tenant workspaces and accounts](tenant-accounts.md) |
+| Tenant administrator | Create users and grant or remove administrator access | [Account and access management](tenant-accounts.md#manage-access-within-a-tenant) |
+| Platform operator | Provision a tenant and its first administrator, allocate nodes and reclaim them | [Tenant lifecycle operations](../admin-guide/tenant-operations.md) |
 
-- [Find available compute](clusters-nodes.md)
-- [Submit and manage a Job](jobs.md)
-- [Attach and verify storage](storage.md)
-- [Add an SSH key and connect to a Worker](ssh-keys.md)
+## Use your workspace
 
-Each guide gives the shortest UI path for completing its task and an **API equivalent** that links to the reference. Request bodies and curl commands are maintained centrally in [API Examples](../api/examples.md).
+After signing in, check your tenant in the [console](console.md), find [available nodes](clusters-nodes.md), then [submit and manage Jobs](jobs.md). Before cloning a Job, check its [storage mounts](storage.md) and your [personal SSH keys](ssh-keys.md).
+
+These guides assume an administrator has deployed the control plane and onboarded at least one data-plane cluster. See the [Administrator Guide](../admin-guide/index.md) for deployment and operations, the [Reference](../reference/index.md) for API paths and fields, and [API Examples](../api/examples.md) for sample requests.

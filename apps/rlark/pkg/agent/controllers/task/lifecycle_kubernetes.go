@@ -11,7 +11,9 @@ import (
 	rlarkv1alpha1 "github.com/rlinf/rlark/api/rlark.io/v1alpha1"
 	taskapi "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/api"
 	raykubernetes "github.com/rlinf/rlark/apps/rlark/pkg/agent/controllers/task/workload/ray/kubernetes"
-	"github.com/rlinf/rlark/apps/rlark/pkg/agent/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/agent/tenantnamespace"
+	"github.com/rlinf/rlark/apps/rlark/pkg/execution/host"
+	"github.com/rlinf/rlark/apps/rlark/pkg/tenant"
 )
 
 type kubernetesEligibility struct{ agentType string }
@@ -60,13 +62,28 @@ func (l kubernetesLifecycle) BeforeReconcile(ctx context.Context, input host.Lif
 		intent := host.IntentForTask(task, rlarkv1alpha1.TaskPhasePending, "", nil, host.StatusPriorityLifecycle)
 		return host.LifecycleDecision{Action: host.LifecycleWait, Reason: "StoppedStatusReset", Status: &intent, Retry: host.RetryDirective{Class: host.RetryOnChange}}, nil
 	}
+	if batchJobTaskFinished(task) {
+		return host.LifecycleDecision{Action: host.LifecycleWait, Reason: "BatchJobFinished", Retry: host.RetryDirective{Class: host.RetryOnChange}}, nil
+	}
 	if task.Spec.Workload.Template == nil {
 		return host.LifecycleDecision{}, fmt.Errorf("ray workload requires a Pod template")
 	}
-	if err := raykubernetes.EnsureImagePullSecrets(ctx, l.controller.LocalKubeClient, task.Spec.Workload.Template, getWorkloadNamespace(task)); err != nil {
+	raykubernetes.ApplyWorkloadIdentity(task.Spec.Workload.Template, task)
+	namespace, err := tenantnamespace.Ensure(ctx, l.controller.LocalKubeClient, tenant.IDOf(task))
+	if err != nil {
+		return host.LifecycleDecision{}, fmt.Errorf("prepare Task workload namespace: %w", err)
+	}
+	if err := raykubernetes.EnsureImagePullSecrets(ctx, l.controller.LocalKubeClient, task.Spec.Workload.Template, namespace); err != nil {
 		return host.LifecycleDecision{}, fmt.Errorf("ensure image pull secrets: %w", err)
 	}
 	return host.LifecycleDecision{Action: host.LifecycleProceed, Reason: "Ready"}, nil
+}
+
+// batchJobTaskFinished preserves the current execution result after native TTL cleanup.
+func batchJobTaskFinished(task *rlarkv1alpha1.Task) bool {
+	return task.Spec.Workload.Carrier.Type == taskapi.CarrierTypeKubernetesBatchJob &&
+		task.Status.ObservedGeneration == task.Generation &&
+		(task.Status.Phase == rlarkv1alpha1.TaskPhaseSucceeded || task.Status.Phase == rlarkv1alpha1.TaskPhaseFailed)
 }
 
 func (l kubernetesLifecycle) AfterReconcile(_ context.Context, input host.LifecycleInput) (*host.StatusIntent, error) {
@@ -110,7 +127,11 @@ func (l kubernetesLifecycle) releaseStaleDrainRequests(ctx context.Context, task
 		return fmt.Errorf("release stale Task Drain requests: %w", err)
 	}
 	log.FromContext(ctx).Info("released stale Task Drain requests",
-		"task", client.ObjectKeyFromObject(task), "operations", released)
+		"controller", "task",
+		"resource", "Task",
+		"namespace", task.Namespace,
+		"name", task.Name,
+		"operations", released)
 	return nil
 }
 

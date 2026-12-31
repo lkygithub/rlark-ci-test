@@ -24,6 +24,7 @@ const (
 
 // Config holds the server configuration parameters.
 type Config struct {
+
 	// HTTPS Port to listen on.
 	HTTPSPort int
 	// SSH Port to listen on.
@@ -48,6 +49,10 @@ type Config struct {
 
 	// DBConfigPath is the file path to the database configuration (e.g., YAML or JSON).
 	DBConfigPath string
+	// StorageManaged requires PostgreSQL for managed deployments.
+	StorageManaged bool
+	// DBMigrationConfigPath supplies startup-only schema owner credentials.
+	DBMigrationConfigPath string
 
 	// PeerServiceName is the DNS name of the peer service for clustering (optional).
 	PeerServiceName string
@@ -111,6 +116,8 @@ func (c *Config) SetupFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&c.AutoSignTLSCACert, "auto-sign-tls-ca-cert", c.AutoSignTLSCACert, "Automatically sign a TLS CA certificate if it does not exist in Kubernetes")
 	fs.StringSliceVar(&c.TLSDomains, "tls-domains", c.TLSDomains, "Comma-separated list of domain names to include in the TLS certificate (e.g., \"localhost\")")
 	fs.StringVar(&c.DBConfigPath, "db-config", c.DBConfigPath, "Path to database configuration file")
+	fs.BoolVar(&c.StorageManaged, "storage-managed", c.StorageManaged, "Require PostgreSQL for managed deployment")
+	fs.StringVar(&c.DBMigrationConfigPath, "db-migration-config", c.DBMigrationConfigPath, "Database owner connection for automatic startup initialization")
 	fs.StringVar(&c.PeerServiceName, "peer-service", c.PeerServiceName, "DNS name of the peer service for clustering")
 	fs.StringSliceVar(&c.Peers, "peers", c.Peers, "Comma-separated list of peer server addresses for clustering")
 	fs.DurationVar(&c.NodeHeartbeatLeaseDuration, "node-heartbeat-lease-duration", c.NodeHeartbeatLeaseDuration, "Duration advertised by node heartbeat Leases.")
